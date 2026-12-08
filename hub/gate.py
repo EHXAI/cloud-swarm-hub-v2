@@ -40,6 +40,18 @@ ALLOWED_COMMANDS = frozenset(
         "policy",
         "quota-exhausted",
         "workspace",
+        # v2 commands (Wave 2B) — still a strict allowlist; anything else
+        # (arbitrary shell, pipes, chaining) raises PermissionError.
+        "ack",
+        "deregister",
+        "drain",
+        "bundle-get",
+        "context-set",
+        "context-get",
+        "context-list",
+        "context-delete",
+        "task-cancel",
+        "metrics",
     }
 )
 
@@ -124,13 +136,15 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("workspace")
 
     p_reg = sub.add_parser("register")
-    p_reg.add_argument("--id", required=True)
+    p_reg.add_argument("--id", default="auto")
     p_reg.add_argument("--name", default=None)
     p_reg.add_argument("--provider", default="antigravity")
     p_reg.add_argument("--tier", default="high")
     p_reg.add_argument("--role", default="auto")
     p_reg.add_argument("--transport", default=None)
     p_reg.add_argument("--max-slots", type=int, default=1)
+    p_reg.add_argument("--capabilities", default=None, help="Comma-separated capability list")
+    p_reg.add_argument("--tags", default=None, help="Comma-separated tag list")
 
     p_hb = sub.add_parser("heartbeat")
     p_hb.add_argument("--agent", required=True)
@@ -190,7 +204,45 @@ def build_parser() -> argparse.ArgumentParser:
     p_quota.add_argument("--agent", required=True)
     p_quota.add_argument("--reason", default="quota_exhausted")
 
+    # --- v2 subcommands ---
+    p_ack = sub.add_parser("ack")
+    p_ack.add_argument("--agent", required=True)
+    p_ack.add_argument("--delivery", "--delivery-id", dest="delivery", required=True)
+
+    p_dereg = sub.add_parser("deregister")
+    p_dereg.add_argument("--agent", required=True)
+
+    p_drain = sub.add_parser("drain")
+    p_drain.add_argument("--agent", required=True)
+
+    p_bundle = sub.add_parser("bundle-get")
+    p_bundle.add_argument("--id", required=True)
+
+    p_ctx_set = sub.add_parser("context-set")
+    p_ctx_set.add_argument("--key", required=True)
+    p_ctx_set.add_argument("--value", default=None, help="Omit to read the value from stdin")
+    p_ctx_set.add_argument("--sender", default="coordinator")
+
+    p_ctx_get = sub.add_parser("context-get")
+    p_ctx_get.add_argument("--key", required=True)
+
+    sub.add_parser("context-list")
+
+    p_ctx_del = sub.add_parser("context-delete")
+    p_ctx_del.add_argument("--key", required=True)
+
+    p_cancel = sub.add_parser("task-cancel")
+    p_cancel.add_argument("--id", required=True)
+
+    sub.add_parser("metrics")
+
     return parser
+
+
+def _split_csv(value: str | None) -> list[str]:
+    if not value:
+        return []
+    return [item.strip() for item in value.split(",") if item.strip()]
 
 
 def _read_stdin_json(stdin_text: str | None = None) -> dict[str, Any]:
@@ -214,7 +266,14 @@ def execute_gate(
         )
 
     parser = build_parser()
-    args = parser.parse_args(tokens)
+    try:
+        args = parser.parse_args(tokens)
+    except SystemExit as exc:
+        # Unknown flags / extra tokens (e.g. shell chaining attempts like
+        # "metrics && id") are forbidden, not a usage crash.
+        raise PermissionError(
+            f"Locked SSH-RPC gate: invalid arguments for '{tokens[0]}'."
+        ) from exc
     cmd = args.cmd
 
     if cmd == "ping":
@@ -235,6 +294,8 @@ def execute_gate(
             "role": args.role,
             "transport": args.transport,
             "max_slots": args.max_slots,
+            "capabilities": _split_csv(args.capabilities),
+            "tags": _split_csv(args.tags),
         }
         return requester("POST", "/api/nodes/register", payload)
 
@@ -334,6 +395,57 @@ def execute_gate(
             f"/api/nodes/{urllib.parse.quote(args.agent)}/quota_exhausted",
             {"reason": args.reason},
         )
+
+    if cmd == "ack":
+        return requester(
+            "POST", "/api/deliveries/ack",
+            {"agent_id": args.agent, "delivery_id": args.delivery},
+        )
+
+    if cmd == "deregister":
+        return requester("DELETE", f"/api/nodes/{urllib.parse.quote(args.agent)}")
+
+    if cmd == "drain":
+        return requester("POST", f"/api/nodes/{urllib.parse.quote(args.agent)}/drain", {})
+
+    if cmd == "bundle-get":
+        return requester("GET", f"/api/bundles/{urllib.parse.quote(args.id)}")
+
+    if cmd == "context-set":
+        value = args.value
+        if value is None:
+            value = (stdin_text if stdin_text is not None else sys.stdin.read()).strip()
+            # Accept a JSON stdin payload {"value": ..., "updated_by": ...} too.
+            if value.startswith("{"):
+                try:
+                    parsed = json.loads(value)
+                except json.JSONDecodeError:
+                    parsed = None
+                if isinstance(parsed, dict) and "value" in parsed:
+                    return requester(
+                        "PUT", f"/api/context/{urllib.parse.quote(args.key)}",
+                        {"value": str(parsed["value"]),
+                         "updated_by": str(parsed.get("updated_by") or args.sender)},
+                    )
+        return requester(
+            "PUT", f"/api/context/{urllib.parse.quote(args.key)}",
+            {"value": value, "updated_by": args.sender},
+        )
+
+    if cmd == "context-get":
+        return requester("GET", f"/api/context/{urllib.parse.quote(args.key)}")
+
+    if cmd == "context-list":
+        return requester("GET", "/api/context")
+
+    if cmd == "context-delete":
+        return requester("DELETE", f"/api/context/{urllib.parse.quote(args.key)}")
+
+    if cmd == "task-cancel":
+        return requester("DELETE", f"/api/tasks/{urllib.parse.quote(args.id)}")
+
+    if cmd == "metrics":
+        return requester("GET", "/api/metrics")
 
     raise PermissionError(f"Unhandled command: {cmd}")
 

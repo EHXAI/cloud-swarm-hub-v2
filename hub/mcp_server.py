@@ -22,15 +22,16 @@ MCP_TOOLS: list[dict[str, Any]] = [
         "description": "Register or refresh an AI agent in the Cloud Swarm Hub roster.",
         "inputSchema": {
             "type": "object",
-            "required": ["id"],
             "properties": {
-                "id": {"type": "string"},
+                "id": {"type": "string", "default": "auto", "description": "Omit or use 'auto' for unlimited zero-numbering scaling; the Hub allocates the next sequential ID."},
                 "name": {"type": "string"},
                 "provider": {"type": "string", "enum": ["antigravity", "gemini", "muse", "claude", "gpt", "custom"]},
                 "tier": {"type": "string", "enum": ["high", "medium", "fast"]},
                 "role": {"type": "string", "enum": ["auto", "coordinator", "coder", "verifier"]},
                 "transport": {"type": "string", "enum": ["git_branch", "bundle"]},
                 "max_slots": {"type": "integer", "minimum": 1, "maximum": 20},
+                "capabilities": {"type": "array", "items": {"type": "string"}},
+                "tags": {"type": "array", "items": {"type": "string"}},
             },
         },
     },
@@ -141,6 +142,59 @@ MCP_TOOLS: list[dict[str, Any]] = [
             },
         },
     },
+    {
+        "name": "ack_delivery",
+        "description": "Acknowledge a two-phase delivery so the wakeup is not rolled back and redelivered.",
+        "inputSchema": {"type": "object", "required": ["agent_id", "delivery_id"],
+                        "properties": {"agent_id": {"type": "string"}, "delivery_id": {"type": "string"}}},
+    },
+    {
+        "name": "deregister_node",
+        "description": "Remove a node from the roster, releasing its task/review leases.",
+        "inputSchema": {"type": "object", "required": ["agent_id"],
+                        "properties": {"agent_id": {"type": "string"}}},
+    },
+    {
+        "name": "drain_node",
+        "description": "Put a node into draining mode so it receives no new tasks.",
+        "inputSchema": {"type": "object", "required": ["agent_id"],
+                        "properties": {"agent_id": {"type": "string"}}},
+    },
+    {
+        "name": "get_bundle",
+        "description": "Fetch a submitted bundle with its files (repo-free bundle retrieval).",
+        "inputSchema": {"type": "object", "required": ["bundle_id"],
+                        "properties": {"bundle_id": {"type": "string"}}},
+    },
+    {
+        "name": "set_context",
+        "description": "Add or update a shared blackboard / contract entry.",
+        "inputSchema": {"type": "object", "required": ["key", "value"],
+                        "properties": {"key": {"type": "string"}, "value": {"type": "string"},
+                                       "updated_by": {"type": "string"}}},
+    },
+    {
+        "name": "get_context",
+        "description": "Read one shared blackboard / contract entry by key.",
+        "inputSchema": {"type": "object", "required": ["key"],
+                        "properties": {"key": {"type": "string"}}},
+    },
+    {
+        "name": "list_context",
+        "description": "List all shared blackboard / contract entries.",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "cancel_task",
+        "description": "Cancel/delete a task by ID.",
+        "inputSchema": {"type": "object", "required": ["task_id"],
+                        "properties": {"task_id": {"type": "string"}}},
+    },
+    {
+        "name": "get_metrics",
+        "description": "Swarm metrics: nodes by role/provider/status, tasks by status, bundles, context entries.",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
 ]
 
 
@@ -161,7 +215,7 @@ def handle_mcp_request(
                 "id": req_id,
                 "result": {
                     "protocolVersion": "2024-11-05",
-                    "serverInfo": {"name": "cloud-swarm-hub", "version": "1.0.0"},
+                    "serverInfo": {"name": "cloud-swarm-hub", "version": "2.0.0"},
                     "capabilities": {"tools": {}},
                 },
             },
@@ -194,7 +248,7 @@ def handle_mcp_request(
 
     try:
         if tool_name == "register_node":
-            req = NodeRegisterRequest(**args)
+            req = NodeRegisterRequest(**{"id": "auto", **args})
             res = db.register_node(req).model_dump()
             state_changed = True
         elif tool_name == "get_next_work":
@@ -290,6 +344,46 @@ def handle_mcp_request(
                 reason=args.get("reason", "quota_exhausted"),
             )
             state_changed = True
+        elif tool_name == "ack_delivery":
+            res = {"acked": db.ack_delivery(args["agent_id"], args["delivery_id"])}
+            state_changed = True
+        elif tool_name == "deregister_node":
+            agent_id = args.get("agent_id") or args.get("node_id")
+            res = {"deleted": db.delete_node(agent_id), "agent_id": agent_id}
+            state_changed = True
+        elif tool_name == "drain_node":
+            agent_id = args.get("agent_id") or args.get("node_id")
+            node = db.set_node_status(agent_id, "draining")
+            if node is None:
+                raise ValueError(f"Node '{agent_id}' not found.")
+            res = node.model_dump()
+            state_changed = True
+        elif tool_name == "get_bundle":
+            bundle_id = args.get("bundle_id") or args.get("id")
+            detail = db.get_bundle_detail(bundle_id)
+            if detail is None:
+                raise ValueError(f"Bundle '{bundle_id}' not found.")
+            res = detail.model_dump()
+        elif tool_name == "set_context":
+            entry = db.set_context(
+                key=args["key"], value=args["value"],
+                updated_by=args.get("updated_by") or "coordinator",
+            )
+            res = entry.model_dump()
+            state_changed = True
+        elif tool_name == "get_context":
+            entry = db.get_context(args["key"])
+            if entry is None:
+                raise ValueError(f"Context key '{args['key']}' not found.")
+            res = entry.model_dump()
+        elif tool_name == "list_context":
+            res = {"entries": [e.model_dump() for e in db.list_context()]}
+        elif tool_name == "cancel_task":
+            task_id = args.get("task_id") or args.get("id")
+            res = {"deleted": db.delete_task(task_id), "task_id": task_id}
+            state_changed = True
+        elif tool_name == "get_metrics":
+            res = db.get_metrics(repo_configured=git_sync.is_configured()).model_dump()
         else:
             return (
                 {
