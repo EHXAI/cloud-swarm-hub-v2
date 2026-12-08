@@ -1,0 +1,34 @@
+{
+  "project": "Cloud Swarm Hub",
+  "architecture": "Locked SSH-RPC + Full-Feature Muse Coding + Multi-Platform SKILL.md (Gemini/Antigravity/Muse/Claude)",
+  "milestones": {
+    "M1": {
+      "title": "Project Skeleton, Config & Shared Data Models",
+      "status": "completed"
+    },
+    "M2": {
+      "title": "VPS Hub Core (SQLite WAL, Smart Coding Router, File Scope Locks, Lease, Failover, Git Sync, FastAPI + WS)",
+      "status": "completed"
+    },
+    "M3": {
+      "title": "Locked SSH-RPC Gate + Multi-Platform swarm-teamwork SKILL.md & Scripts (swarm_wait, muse_workspace)",
+      "status": "completed"
+    },
+    "M4": {
+      "title": "Live Dark-Mode Dashboard + Remote MCP Server (/mcp)",
+      "status": "completed"
+    },
+    "M5": {
+      "title": "VPS Installer, Hardened Systemd/Docker Deploy & Full Documentation",
+      "status": "completed"
+    },
+    "M6": {
+      "title": "Full E2E Multi-Agent Test Suite & Live VPS Deployment Verification",
+      "status": "completed"
+    }
+  },
+  "verification": {
+    "unit_and_e2e_tests": "13/13 passed (pytest -v)",
+    "live_vps_verified": "Debian 13 Linux VPS (systemd swarm-hub active, Locked SSH-RPC rc=126 verified, stealth 404 secret URL verified, live AG + Muse workflow verified)"
+  }
+}

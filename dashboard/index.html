@@ -1,0 +1,142 @@
+<!DOCTYPE html>
+<html lang="en" dir="ltr">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Cloud Swarm Hub — Multi-AI Teamwork Control</title>
+  <meta name="description" content="Live bilingual control dashboard for orchestrating Antigravity, Gemini, Muse, and Claude agents in a unified Swarm." />
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <!-- Token Auth Modal -->
+  <div id="auth-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="auth-title">
+    <div class="modal-card">
+      <h2 id="auth-title" data-i18n="authTitle">Connect to Cloud Swarm Hub</h2>
+      <p class="muted" data-i18n="authSubtitle">Enter your SWARM_API_TOKEN to unlock live WebSocket telemetry and controls.</p>
+      <form id="auth-form" class="stack-sm">
+        <label class="field-label" for="token-input" data-i18n="apiTokenLabel">API Token</label>
+        <input id="token-input" type="password" autocomplete="off" data-i18n-placeholder="tokenPlaceholder" placeholder="Enter SWARM_API_TOKEN" required />
+        <div id="auth-error" class="error-text hidden"></div>
+        <button type="submit" class="btn btn-primary" data-i18n="connectBtn">Connect</button>
+      </form>
+    </div>
+  </div>
+
+  <!-- Top Navigation Bar -->
+  <header class="topbar">
+    <div class="topbar-brand">
+      <h1>Cloud Swarm Hub</h1>
+      <span id="ws-status" class="status-chip status-offline">Offline</span>
+    </div>
+
+    <div class="topbar-controls">
+      <div class="policy-group" role="group" aria-label="Coding Routing Policy">
+        <span class="policy-label" data-i18n="codingSplit">Coding Split</span>
+        <button type="button" class="policy-btn" data-policy="save_ag" id="pol-save_ag" data-i18n="polSaveAg">Save AG (Muse Heavy)</button>
+        <button type="button" class="policy-btn" data-policy="balanced" id="pol-balanced" data-i18n="polBalanced">Balanced</button>
+        <button type="button" class="policy-btn" data-policy="all_hands" id="pol-all_hands" data-i18n="polAllHands">All-Hands</button>
+      </div>
+      <div class="policy-group" role="group" aria-label="Language">
+        <button type="button" class="policy-btn" data-lang="en" id="lang-en">EN</button>
+        <button type="button" class="policy-btn" data-lang="fa" id="lang-fa">فارسی</button>
+      </div>
+      <button type="button" id="btn-token" class="btn btn-ghost" data-i18n="tokenBtn">Token</button>
+    </div>
+  </header>
+
+  <!-- Main Workspace -->
+  <main class="layout">
+    <!-- Summary Telemetry Strip -->
+    <section class="metrics-strip" aria-label="Swarm Summary">
+      <div class="metric-item">
+        <span class="metric-label" data-i18n="metricGoal">Active Goal</span>
+        <span id="m-goal" class="metric-value">No active goal</span>
+      </div>
+      <div class="metric-item">
+        <span class="metric-label" data-i18n="metricAgents">Online Agents</span>
+        <span id="m-agents" class="metric-value mono">0 / 0</span>
+      </div>
+      <div class="metric-item">
+        <span class="metric-label" data-i18n="metricTasks">Tasks Done</span>
+        <span id="m-tasks" class="metric-value mono">0 / 0</span>
+      </div>
+      <div class="metric-item">
+        <span class="metric-label" data-i18n="metricBundles">Muse Bundles</span>
+        <span id="m-bundles" class="metric-value mono">0</span>
+      </div>
+    </section>
+
+    <!-- Primary Grid -->
+    <div class="workspace-grid">
+      <!-- Left Column: Roster + New Goal -->
+      <aside class="sidebar-col">
+        <section class="panel" aria-labelledby="goal-heading">
+          <div class="panel-head">
+            <h2 id="goal-heading" data-i18n="launchGoal">Launch Goal</h2>
+            <span id="repo-indicator" class="meta-tag">Git Mirror: —</span>
+          </div>
+          <form id="goal-form" class="stack-sm">
+            <input id="goal-title" type="text" data-i18n-placeholder="goalTitlePh" placeholder="Goal title (e.g., Build SaaS Billing Engine)" required />
+            <textarea id="goal-desc" rows="3" data-i18n-placeholder="goalDescPh" placeholder="Architecture notes, requirements, acceptance criteria..." required></textarea>
+            <input id="goal-repo" type="text" data-i18n-placeholder="goalRepoPh" placeholder="Optional GitHub repo URL" />
+            <button type="submit" class="btn btn-primary" data-i18n="dispatchGoalBtn">Dispatch to Coordinator</button>
+          </form>
+        </section>
+
+        <section class="panel" aria-labelledby="roster-heading">
+          <div class="panel-head">
+            <h2 id="roster-heading" data-i18n="teamRoster">Team Roster</h2>
+            <span id="roster-count" class="meta-tag mono">0 nodes</span>
+          </div>
+          <div id="roster-list" class="roster-list">
+            <div class="empty-state" data-i18n="emptyRoster">Waiting for Antigravity / Muse agents to connect via SSH-RPC...</div>
+          </div>
+
+          <div class="swap-box">
+            <div class="swap-title" data-i18n="quickSwap">Quick Role Swap</div>
+            <div class="swap-row">
+              <select id="swap-a" aria-label="First agent"></select>
+              <span class="muted">↔</span>
+              <select id="swap-b" aria-label="Second agent"></select>
+              <button type="button" id="btn-swap" class="btn btn-secondary" data-i18n="swapBtn">Swap</button>
+            </div>
+          </div>
+        </section>
+      </aside>
+
+      <!-- Center Column: Wave & Task Board -->
+      <section class="panel board-col" aria-labelledby="tasks-heading">
+        <div class="panel-head">
+          <h2 id="tasks-heading" data-i18n="waveBoard">Wave &amp; Task Board</h2>
+          <div class="filter-pills" id="status-filters">
+            <button type="button" class="filter-btn active" data-filter="all" data-i18n="filterAll">All</button>
+            <button type="button" class="filter-btn" data-filter="active" data-i18n="filterActive">Active</button>
+            <button type="button" class="filter-btn" data-filter="review" data-i18n="filterReview">Review</button>
+            <button type="button" class="filter-btn" data-filter="done" data-i18n="filterDone">Done</button>
+          </div>
+        </div>
+        <div id="tasks-container" class="tasks-grid">
+          <div class="empty-state" data-i18n="emptyTasks">No tasks queued yet. Launch a Goal to wake the Coordinator.</div>
+        </div>
+      </section>
+
+      <!-- Right Column: Live @mention Board & Bundles -->
+      <section class="panel feed-col" aria-labelledby="feed-heading">
+        <div class="panel-head">
+          <h2 id="feed-heading" data-i18n="sharedBoard">Shared @mention Board</h2>
+          <span class="meta-tag" data-i18n="liveStream">Live Stream</span>
+        </div>
+        <div id="messages-feed" class="messages-feed">
+          <div class="empty-state" data-i18n="emptyMessages">Board messages, @mentions, and failover events appear here live.</div>
+        </div>
+        <form id="chat-form" class="chat-composer">
+          <input id="chat-input" type="text" data-i18n-placeholder="chatPh" placeholder="Message team (e.g., @coordinator prioritize auth tests)..." required />
+          <button type="submit" class="btn btn-primary" data-i18n="sendBtn">Send</button>
+        </form>
+      </section>
+    </div>
+  </main>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

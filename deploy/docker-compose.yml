@@ -1,0 +1,18 @@
+services:
+  swarm-hub:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    container_name: cloud-swarm-hub
+    restart: unless-stopped
+    env_file:
+      - ../.env
+    ports:
+      - "127.0.0.1:8000:8000"
+    volumes:
+      - swarm_data:/data
+      - swarm_worktrees:/worktrees
+
+volumes:
+  swarm_data:
+  swarm_worktrees:

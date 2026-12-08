@@ -1,0 +1,24 @@
+[Unit]
+Description=Cloud Swarm Hub (Multi-AI Teamwork & SSH-RPC Coordinator)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=swarm
+Group=swarm
+WorkingDirectory=/opt/swarm/app
+EnvironmentFile=/opt/swarm/.env
+Environment=PYTHONPATH=/opt/swarm/app
+ExecStart=/opt/swarm/.venv/bin/uvicorn hub.main:app --host ${SWARM_HOST} --port ${SWARM_PORT}
+Restart=always
+RestartSec=3
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/opt/swarm/data /opt/swarm/worktrees -/opt/swarm/repo
+
+[Install]
+WantedBy=multi-user.target
