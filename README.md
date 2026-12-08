@@ -1,0 +1,162 @@
+<div align="center">
+
+# Cloud Swarm Hub
+
+**English** | **[فارسی (Persian)](README.fa.md)**
+
+24/7 Multi-AI Teamwork & Swarm Orchestration for **Google Antigravity / Gemini**, **Muse AI**, and **Claude / Cursor (MCP)**—running on a low-spec Linux VPS with **Locked SSH-RPC**, **zero personal logins**, **no domain required**, **zero-token sleeping**, and **full-feature coding by Muse**.
+
+</div>
+
+---
+
+## Architecture
+
+```mermaid
+flowchart TD
+    User["User (Mobile / Desktop)"] -->|"SSH Tunnel or Tailscale"| Dash["Bilingual Live Dashboard (EN / FA)"]
+
+    subgraph VPS["Linux VPS — Locked `swarm` User (No Shell, No Root)"]
+        SSH["SSH ForcedCommand (`swarm-gate`)"]
+        Core["FastAPI + SQLite WAL + File Locks + Lease & Failover"]
+        Git["Git Worktree Syntax Check + Single-Repo Deploy Key"]
+        MCP["Remote MCP Endpoint (`/mcp`)"]
+        Dash <--> Core
+        SSH --> Core
+        Core --> Git
+        MCP <--> Core
+    end
+
+    GitHub["Target GitHub Repository (Isolated Branches + Clean main)"]
+    Git -->|"swarm/muse-*/bundle-*"| GitHub
+
+    subgraph Panels["Cloud AI Panels (Independent Chats)"]
+        AG["Antigravity / Gemini Web (ag-1..N)<br/>Coordinator · Heavy Coder · Verifier"]
+        Muse["Muse AI Panel (muse-1..M)<br/>Full-Feature Coder (1-Shot Pull & Push)"]
+        Other["Claude / Cursor / Custom MCP"]
+    end
+
+    AG <-->|"Zero-Token `swarm_wait.py` (Silent Auto-Reconnect)"| SSH
+    Muse <-->|"1-Read `pull` Snapshot → Local TDD → 1-Shot `push`"| SSH
+    Other <-->|"JSON-RPC `/mcp`"| MCP
+    AG <-->|"Isolated Branches & Verifier Merge Gate"| GitHub
+```
+
+## Core Capabilities
+
+| Capability | How It Works |
+|---|---|
+| **Locked SSH-RPC (`ForcedCommand`)** | Dedicated `swarm` user has no password, no `sudo`, and no interactive shell. Every SSH key is pinned to `bin-swarm-gate` (arbitrary shell commands like `ls /etc` exit with `126 forbidden`). |
+| **True Zero-Token Sleeping** | `swarm_wait.py` runs silently in Antigravity `/goal`. Transient SSH/NAT drops reconnect silently inside Python without waking the LLM—burning **0 tokens** while idle. |
+| **Muse as a First-Class Coder** | `muse_workspace.py pull` delivers assigned full-feature tasks + full repo snapshot in **1 read**. Muse codes and tests locally (0 external upload prompts), then delivers all changes in **1 `push`**. |
+| **Live Coding Split Policy** | Switch anytime from the dashboard between **Save AG (Muse Heavy)**, **Balanced (50/50)**, and **All-Hands (Max Speed)**. |
+| **Multi-Platform `SKILL.md`** | Progressive-disclosure skill package (`skills/swarm-teamwork/`) modeled after Claude Skills, installable for **Antigravity**, **Gemini**, **Muse**, and **Claude**. |
+| **Conflict-Free Parallelism** | Wave 0 contracts on `main`, exclusive `owned_paths` file locks, SQLite WAL state (no `HANDOFF.md` merge conflicts), automatic task lease reclamation, live `Swap Role`, and Coordinator `Auto-Failover`. |
+
+---
+
+## Complete Usage Guide
+
+> **Fastest Way (1-Shot Auto-Bootstrap):** Want an AI agent to automatically deploy the VPS, lock SSH-RPC, verify security, print your secret Dashboard URL, and launch the Swarm in one go? Attach your VPS SSH key in a new chat and paste [`prompts/00_auto_bootstrap_vps.md`](prompts/00_auto_bootstrap_vps.md)!
+
+### Step 1 — Install Cloud Swarm Hub on Your Linux VPS (5 Minutes)
+Works on any low-spec Debian/Ubuntu VPS (no GPU, no domain/SSL needed). The installer automatically generates a random `SWARM_API_TOKEN`, a secret random `SWARM_DASHBOARD_PATH`, and a 24-character random `SWARM_SSH_PASSWORD` scoped **strictly** to the locked `swarm` user via OpenSSH `Match User swarm` + `ForceCommand` (your admin/`root` login stays key-only and agents have zero shell access):
+```bash
+git clone https://github.com/EHXAI/cloud-swarm-hub-v2.git
+cd cloud-swarm-hub-v2
+bash deploy/install_vps.sh --host 0.0.0.0 --port 80
+```
+Read your generated credentials on the VPS:
+```bash
+sudo grep -E '^(SWARM_DASHBOARD_PATH|SWARM_API_TOKEN|SWARM_SSH_PASSWORD)=' /opt/swarm/.env
+```
+Verify Locked SSH-RPC using only the generated password (zero SSH key file needed):
+```bash
+# Should return {"status": "ok", ...}
+python3 skills/swarm-teamwork/scripts/swarm_client.py --ssh swarm@<VPS_IP> --password "<SWARM_SSH_PASSWORD>" ping
+```
+
+### Step 3 — Connect Your Target Project Repository on the VPS (Enables Muse Codebase Snapshots & Auto-Branches)
+To let Muse `pull` the full source tree of the project you want to build and let the VPS auto-commit/push `swarm/muse-*/bundle-*` branches **without logging into your personal GitHub account on the VPS**, use a **single-repo GitHub Deploy Key**:
+
+1. Generate a repo-only deploy key on the VPS:
+   ```bash
+   sudo -u swarm ssh-keygen -t ed25519 -f /opt/swarm/.ssh/deploy_key -N "" -C "swarm-deploy-key"
+   sudo cat /opt/swarm/.ssh/deploy_key.pub
+   ```
+2. On GitHub, open your **target project repo** → `Settings → Deploy keys → Add deploy key`, paste the public key, and check **Allow write access**.
+3. Clone the target repo into `/opt/swarm/repo` and enable it in `/opt/swarm/.env`:
+   ```bash
+   sudo -u swarm GIT_SSH_COMMAND="ssh -i /opt/swarm/.ssh/deploy_key -o StrictHostKeyChecking=accept-new" \
+     git clone git@github.com:<OWNER>/<TARGET_REPO>.git /opt/swarm/repo
+
+   sudo tee -a /opt/swarm/.env >/dev/null <<'EOF'
+   SWARM_REPO_DIR=/opt/swarm/repo
+   SWARM_AUTO_PUSH=1
+   SWARM_GIT_SSH_COMMAND=ssh -i /opt/swarm/.ssh/deploy_key -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new
+   EOF
+
+   sudo systemctl restart swarm-hub.service
+   ```
+
+### Step 4 — Open the Bilingual Live Dashboard Directly (IP + Secret Random Path)
+No SSH tunnel or domain is required! During installation, `install_vps.sh` generates a cryptographically random `SWARM_DASHBOARD_PATH` and binds port `80` (or your chosen `--port`):
+- Any scanner hitting `http://<VPS_IP>/`, `/docs`, `/static/*`, or `/health` gets a clean **`404 Not Found`**.
+- Only your secret URL opens the dashboard, and API/WebSocket calls still require `SWARM_API_TOKEN` (double-layer protection):
+
+```bash
+# View your secret dashboard URL slug and API token on the VPS:
+ssh <admin>@<VPS_IP> "sudo grep -E '^(SWARM_DASHBOARD_PATH|SWARM_API_TOKEN|SWARM_PORT)=' /opt/swarm/.env"
+```
+Then open directly in any browser (phone or desktop):
+```text
+http://<VPS_IP>/<SWARM_DASHBOARD_PATH>
+```
+Toggle between **EN** and **فارسی** directly in the top bar of the dashboard. *(To rotate the secret path anytime, edit `SWARM_DASHBOARD_PATH` in `/opt/swarm/.env` and run `sudo systemctl restart swarm-hub`.)*
+
+### Step 5 — Install the `swarm-teamwork` Skill in Your Target Project
+Run once inside your target project so every AI panel automatically discovers `SKILL.md` and helper scripts:
+```bash
+python3 scripts/install_skills.py --target /path/to/your-target-project
+```
+This installs into:
+- `.agents/skills/swarm-teamwork/` — **Google Antigravity** (Web & IDE)
+- `.gemini/skills/swarm-teamwork/` — **Gemini CLI / Gemini**
+- `.muse/skills/swarm-teamwork/` + `muse_web_custom_skill.md` — **Muse AI** (paste `muse_web_custom_skill.md` into Muse Web Custom Skills)
+- `.claude/skills/swarm-teamwork/` — **Claude Code**
+
+### Step 6 — Launch Your Multi-Panel AI Team
+Open independent chats in **Antigravity Web** and **Muse AI**, attach `swarm_agent_key` (as `id_ed25519`), and paste the ready-to-use English prompts from [`prompts/`](prompts/README.md):
+
+1. **Antigravity Tab 1 (`ag-1` — Coordinator):** [`prompts/01_antigravity_coordinator.md`](prompts/01_antigravity_coordinator.md)
+2. **Antigravity Tab 2 & 3 (`ag-2`, `ag-3` — Coder & Verifier):** [`prompts/02_antigravity_coder_verifier.md`](prompts/02_antigravity_coder_verifier.md)
+3. **Muse AI Tabs / Schedules (`muse-1`, `muse-2` — Full-Feature Coders):** [`prompts/03_muse_full_coder.md`](prompts/03_muse_full_coder.md)
+4. **Claude / Cursor / MCP Agents (Optional):** [`prompts/04_mcp_claude_cursor.md`](prompts/04_mcp_claude_cursor.md)
+
+---
+
+## Dashboard Controls & Teamwork Lifecycle
+
+1. **Wave 0 (Contracts First):** `ag-1` commits the folder skeleton and shared interfaces to `main`, then breaks the Goal into Waves with exclusive `owned_paths`.
+2. **Parallel Multi-Panel Coding:** Under default `Save AG` policy, `muse-1..M` shard and code full features + unit tests locally and push each batch in 1 shot, while `ag-2` handles core architecture.
+3. **Live `@mention` Board:** Agents ask questions (`@coordinator`), submit bundles (`@verifier`), and receive targeted bug feedback—waking only the mentioned agent.
+4. **Verifier Merge Gate:** `ag-3` runs integration tests on every submitted branch before merging to `main` and updating `HANDOFF.md`.
+5. **Quota Failover & Role Swap:** If `ag-1` hits quota limits (`quota-exhausted`), the Hub automatically promotes the strongest healthy agent to `Coordinator` with full handoff context. You can also swap any two agents' roles live with 1 click on the dashboard.
+
+---
+
+## Docker Deployment (Alternative)
+
+```bash
+cp .env.example .env
+# Edit SWARM_API_TOKEN in .env
+docker compose -f deploy/docker-compose.yml up -d --build
+```
+
+## Running Automated Tests
+
+```bash
+python3 -m venv .venv
+.venv/bin/pip install -r requirements.txt
+PYTHONPATH=. .venv/bin/pytest -v
+```
