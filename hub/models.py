@@ -105,7 +105,7 @@ class TaskBulkCreateRequest(BaseModel):
     goal_id: str
     created_by: str
     tasks: list[TaskCreateItem] = Field(..., min_length=1, max_length=100)
-    allow_same_wave_overlap: bool = False
+    allow_same_wave_overlap: bool = True
 
 
 class TaskUpdateRequest(BaseModel):

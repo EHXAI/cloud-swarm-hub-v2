@@ -1,4 +1,4 @@
-"""Smart coding router, file-lock scheduler, and Coordinator auto-failover logic."""
+"""Smart coding router, file-lock scheduler, multi-verifier review locking, and Coordinator auto-failover logic."""
 
 from __future__ import annotations
 
@@ -7,27 +7,27 @@ import sqlite3
 from datetime import timedelta
 from typing import TYPE_CHECKING
 
-from hub.db import SwarmDB, iso_now, paths_overlap, utc_now
+from hub.db import (
+    PROVIDER_COORD_RANK,
+    TIER_RANK,
+    SwarmDB,
+    iso_now,
+    parse_iso,
+    paths_overlap,
+    short_id,
+    utc_now,
+)
 from hub.models import NextWorkResponse, NodeRecord, RoutingPolicy, TaskRecord
 
 if TYPE_CHECKING:
     from hub.git_sync import GitSyncManager
 
-TIER_RANK = {"high": 3, "medium": 2, "fast": 1}
-PROVIDER_COORD_RANK = {
-    "antigravity": 5,
-    "gemini": 4,
-    "claude": 4,
-    "gpt": 3,
-    "custom": 2,
-    "muse": 1,
-}
 DIFFICULTY_SCORE = {"high": 3, "medium": 2, "low": 1}
 
 
 def _has_healthy_provider(nodes: list[NodeRecord], provider: str, role: str = "coder") -> bool:
     return any(
-        n.provider == provider and n.role == role and n.status not in ("quota_exhausted", "offline")
+        n.provider == provider and n.role == role and n.status not in ("quota_exhausted", "offline", "draining")
         for n in nodes
     )
 
@@ -39,6 +39,12 @@ def _task_matches_policy(
     all_nodes: list[NodeRecord],
 ) -> tuple[bool, int]:
     """Return (eligible, priority_score) for assigning `task` to `node`."""
+    if task.required_capabilities:
+        node_caps = {c.strip().lower() for c in node.capabilities if c.strip()}
+        req_caps = {c.strip().lower() for c in task.required_capabilities if c.strip()}
+        if not req_caps.issubset(node_caps):
+            return (False, 0)
+
     if task.preferred_provider and task.preferred_provider != node.provider:
         # Allow fallback only if no healthy coder of the preferred provider exists
         if _has_healthy_provider(all_nodes, task.preferred_provider, role="coder"):
@@ -49,7 +55,7 @@ def _task_matches_policy(
         n.provider != "muse"
         and n.role == "coder"
         and n.tier == "high"
-        and n.status not in ("quota_exhausted", "offline")
+        and n.status not in ("quota_exhausted", "offline", "draining")
         for n in all_nodes
     )
 
@@ -120,19 +126,39 @@ def claim_next_work(
     claim: bool = True,
 ) -> NextWorkResponse:
     """Atomically evaluate and optionally claim actionable work/messages for `agent_id`."""
-    now = iso_now()
-    lease_until = (utc_now() + timedelta(seconds=db.lease_seconds)).isoformat()
+    now_dt = utc_now()
+    now = now_dt.isoformat()
+    lease_until = (now_dt + timedelta(seconds=db.lease_seconds)).isoformat()
 
     with db.transaction() as conn:
+        db.reclaim_unacked_deliveries(conn)
         db.reclaim_expired_leases(conn)
+        db.reclaim_stale_nodes(conn, exclude_node_id=agent_id)
+
         node_row = conn.execute("SELECT * FROM nodes WHERE id=?", (agent_id,)).fetchone()
         if not node_row:
             raise ValueError(f"Node '{agent_id}' is not registered.")
+
+        prev_last_read_msg_seq = int(node_row["last_read_msg_seq"])
+        role_changed_was_unread = 1 if bool(node_row["role_changed_unread"]) else 0
 
         policy = db.get_routing_policy(conn)
         node = db._row_to_node(conn, node_row)
         all_nodes = db.list_nodes(conn)
         goal = db.get_active_goal(conn)
+        context_dict = {c.key: c.value for c in db.list_context(conn)}
+
+        if node.status == "quota_exhausted":
+            return NextWorkResponse(
+                agent_id=agent_id,
+                role=node.role,
+                routing_policy=policy,
+                actionable=False,
+                reason="quota_exhausted",
+                goal=goal,
+                context=context_dict,
+                roster=all_nodes,
+            )
 
         role_changed = bool(node_row["role_changed_unread"])
         unread_msgs = db.get_unread_targeted_messages(conn, node_row, mark_read=claim)
@@ -141,14 +167,16 @@ def claim_next_work(
         goal_tasks: list[TaskRecord] = []
         if goal:
             trows = conn.execute(
-                "SELECT * FROM tasks WHERE goal_id=? ORDER BY wave ASC, created_at ASC",
+                "SELECT * FROM tasks WHERE goal_id=? ORDER BY wave ASC, priority DESC, created_at ASC",
                 (goal.id,),
             ).fetchall()
             goal_tasks = [db._row_to_task(r) for r in trows]
         tasks_by_id = {t.id: t for t in goal_tasks}
 
         claimed_tasks: list[TaskRecord] = []
+        newly_claimed_tasks: list[TaskRecord] = []
         review_tasks: list[TaskRecord] = []
+        newly_claimed_reviews: list[TaskRecord] = []
         reasons: list[str] = []
 
         if role_changed:
@@ -159,16 +187,11 @@ def claim_next_work(
         if unread_msgs:
             reasons.append(f"messages:{len(unread_msgs)}")
 
-        if node.status == "quota_exhausted":
-            return NextWorkResponse(
-                agent_id=agent_id,
-                role=node.role,
-                routing_policy=policy,
-                actionable=False,
-                reason="quota_exhausted",
-                goal=goal,
-                roster=all_nodes,
-            )
+        healthy_verifiers = [
+            n
+            for n in all_nodes
+            if n.role == "verifier" and n.status not in ("quota_exhausted", "offline", "draining")
+        ]
 
         # ---------- Role: Coordinator ----------
         if node.role == "coordinator":
@@ -180,18 +203,67 @@ def claim_next_work(
             if failed_tasks:
                 reasons.append(f"failed_tasks:{len(failed_tasks)}")
                 claimed_tasks = failed_tasks
+            if len(healthy_verifiers) == 0 and node.status != "draining":
+                pending_reviews = [t for t in goal_tasks if t.status == "review"]
+                if pending_reviews:
+                    review_tasks = pending_reviews
+                    reasons.append(f"review_fallback:{len(pending_reviews)}")
 
         # ---------- Role: Verifier ----------
         elif node.role == "verifier":
-            review_tasks = [t for t in goal_tasks if t.status == "review"]
+            already_held = [
+                t
+                for t in goal_tasks
+                if t.status == "review"
+                and t.reviewer_id == agent_id
+                and (not t.review_lease_expires_at or parse_iso(t.review_lease_expires_at) >= now_dt)
+            ]
+            if node.status != "draining":
+                available_reviews = [
+                    t
+                    for t in goal_tasks
+                    if t.status == "review"
+                    and (
+                        not t.reviewer_id
+                        or (t.review_lease_expires_at is not None and parse_iso(t.review_lease_expires_at) < now_dt)
+                    )
+                ]
+                available_reviews.sort(key=lambda t: (-t.priority, t.wave, t.created_at))
+
+                if len(healthy_verifiers) > 1 or node.max_slots > 1 or mode == "single":
+                    cap = 1 if mode == "single" else node.max_slots
+                    want_reviews = max(0, cap - len(already_held))
+                else:
+                    want_reviews = len(available_reviews)
+
+                for cand_rev in available_reviews[:want_reviews]:
+                    if claim:
+                        cur = conn.execute(
+                            """
+                            UPDATE tasks
+                            SET reviewer_id=?, review_lease_expires_at=?, updated_at=?
+                            WHERE id=? AND status='review'
+                              AND (reviewer_id IS NULL OR reviewer_id='' OR (review_lease_expires_at IS NOT NULL AND review_lease_expires_at < ?))
+                            """,
+                            (agent_id, lease_until, now, cand_rev.id, now),
+                        )
+                        if cur.rowcount > 0:
+                            updated_row = conn.execute("SELECT * FROM tasks WHERE id=?", (cand_rev.id,)).fetchone()
+                            if updated_row:
+                                newly_claimed_reviews.append(db._row_to_task(updated_row))
+                    else:
+                        newly_claimed_reviews.append(cand_rev)
+
+            review_tasks = already_held + newly_claimed_reviews
             if review_tasks:
                 reasons.append(f"review_queue:{len(review_tasks)}")
 
         # ---------- Role: Coder ----------
         elif node.role == "coder":
-            # Check if this coder has failed tasks needing revision
             own_failed = [
-                t for t in goal_tasks if t.status == "failed" and t.assigned_to == agent_id
+                t
+                for t in goal_tasks
+                if t.status == "failed" and t.assigned_to == agent_id and t.attempt_count < t.max_retries
             ]
             if own_failed:
                 reasons.append(f"fix_requested:{len(own_failed)}")
@@ -204,7 +276,7 @@ def claim_next_work(
             available_slots = max(0, node.max_slots - node.active_slots)
             want_count = available_slots if effective_mode == "batch" else min(1, available_slots)
 
-            if goal and want_count > 0:
+            if node.status != "draining" and goal and want_count > 0:
                 incomplete_waves = sorted({t.wave for t in goal_tasks if t.status != "done"})
                 active_wave = incomplete_waves[0] if incomplete_waves else None
                 locked_paths = _locked_paths_for_other_agents(conn, agent_id)
@@ -214,6 +286,8 @@ def claim_next_work(
                 for t in goal_tasks:
                     if t.status != "pending":
                         continue
+                    if t.attempt_count >= t.max_retries:
+                        continue
                     if active_wave is not None and t.wave > active_wave:
                         continue
                     if not _deps_satisfied(t, tasks_by_id):
@@ -222,12 +296,11 @@ def claim_next_work(
                     if eligible:
                         candidates.append((score, t))
 
-                # Highest priority first
-                candidates.sort(key=lambda pair: (-pair[0], pair[1].created_at))
+                # Highest explicit priority first, then policy score, then FIFO
+                candidates.sort(key=lambda pair: (-pair[1].priority, -pair[0], pair[1].created_at))
 
-                newly_claimed: list[TaskRecord] = []
                 for _, cand in candidates:
-                    if len(newly_claimed) >= want_count:
+                    if len(newly_claimed_tasks) >= want_count:
                         break
                     if paths_overlap(cand.owned_paths, locked_paths) or paths_overlap(cand.owned_paths, batch_paths):
                         continue
@@ -237,32 +310,82 @@ def claim_next_work(
                             if node.transport == "git_branch"
                             else None
                         )
-                        conn.execute(
+                        cur = conn.execute(
                             """
                             UPDATE tasks
                             SET status='assigned', assigned_to=?, branch_name=COALESCE(branch_name, ?),
-                                lease_expires_at=?, updated_at=?
+                                lease_expires_at=?, attempt_count=attempt_count + 1, updated_at=?
                             WHERE id=? AND status='pending'
                             """,
                             (agent_id, branch, lease_until, now, cand.id),
                         )
-                        updated_row = conn.execute("SELECT * FROM tasks WHERE id=?", (cand.id,)).fetchone()
-                        newly_claimed.append(db._row_to_task(updated_row))
+                        if cur.rowcount > 0:
+                            updated_row = conn.execute("SELECT * FROM tasks WHERE id=?", (cand.id,)).fetchone()
+                            if updated_row:
+                                newly_claimed_tasks.append(db._row_to_task(updated_row))
                     else:
-                        newly_claimed.append(cand)
+                        newly_claimed_tasks.append(cand)
                     batch_paths.extend(cand.owned_paths)
 
-                if newly_claimed:
-                    claimed_tasks.extend(newly_claimed)
-                    reasons.append(f"assigned_tasks:{len(newly_claimed)}")
+                if newly_claimed_tasks:
+                    claimed_tasks.extend(newly_claimed_tasks)
+                    reasons.append(f"assigned_tasks:{len(newly_claimed_tasks)}")
+
+            if include_workspace and goal:
+                existing_active = [
+                    t
+                    for t in goal_tasks
+                    if t.assigned_to == agent_id and t.status in ("assigned", "in_progress")
+                ]
+                existing_ids = {t.id for t in claimed_tasks}
+                added = [t for t in existing_active if t.id not in existing_ids]
+                if added:
+                    claimed_tasks.extend(added)
+                    reasons.append(f"active_tasks:{len(added)}")
 
         actionable = bool(reasons)
+        delivery_id: str | None = None
         if claim:
-            new_status = "working" if (claimed_tasks or review_tasks or (node.role == "coordinator" and actionable)) else "sleeping"
-            conn.execute(
-                "UPDATE nodes SET last_seen=?, status=? WHERE id=?",
-                (now, new_status, agent_id),
-            )
+            if actionable:
+                delivery_id = short_id("deliv")
+                deliv_expires = (now_dt + timedelta(seconds=db.ack_timeout_seconds)).isoformat()
+                conn.execute(
+                    """
+                    INSERT INTO deliveries(
+                        id, agent_id, prev_last_read_msg_seq, role_changed_was_unread,
+                        task_ids_json, review_task_ids_json, expires_at, acked
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 0)
+                    """,
+                    (
+                        delivery_id,
+                        agent_id,
+                        prev_last_read_msg_seq,
+                        role_changed_was_unread,
+                        json.dumps([t.id for t in newly_claimed_tasks]),
+                        json.dumps([t.id for t in newly_claimed_reviews]),
+                        deliv_expires,
+                    ),
+                )
+
+            if node.status == "draining":
+                new_status = "draining"
+            else:
+                new_status = (
+                    "working"
+                    if (claimed_tasks or review_tasks or (node.role == "coordinator" and actionable))
+                    else "sleeping"
+                )
+
+            if delivery_id is not None:
+                conn.execute(
+                    "UPDATE nodes SET last_seen=?, status=?, unacked_delivery_id=? WHERE id=?",
+                    (now, new_status, delivery_id, agent_id),
+                )
+            else:
+                conn.execute(
+                    "UPDATE nodes SET last_seen=?, status=? WHERE id=?",
+                    (now, new_status, agent_id),
+                )
             all_nodes = db.list_nodes(conn)
 
     workspace = None
@@ -275,10 +398,12 @@ def claim_next_work(
         routing_policy=policy,
         actionable=actionable,
         reason=", ".join(reasons) if reasons else "idle",
+        delivery_id=delivery_id,
         goal=goal,
         tasks=claimed_tasks,
         review_tasks=review_tasks,
         messages=unread_msgs,
+        context=context_dict,
         workspace=workspace,
         roster=all_nodes,
     )
@@ -297,64 +422,21 @@ def handle_quota_exhausted(
             raise ValueError(f"Node '{node_id}' not found.")
 
         was_role = row["role"]
+        db._rollback_agent_unacked_deliveries(conn, node_id, now)
         conn.execute(
-            "UPDATE nodes SET status='quota_exhausted', last_seen=? WHERE id=?",
-            (now, node_id),
+            "UPDATE nodes SET status='quota_exhausted', last_error=?, unacked_delivery_id=NULL, last_seen=? WHERE id=?",
+            (reason, now, node_id),
         )
-
-        # Release any unfinished tasks held by this node back to pending
-        held = conn.execute(
-            "SELECT id FROM tasks WHERE assigned_to=? AND status IN ('assigned', 'in_progress')",
-            (node_id,),
-        ).fetchall()
-        released_ids = [r["id"] for r in held]
-        for tid in released_ids:
-            conn.execute(
-                "UPDATE tasks SET status='pending', assigned_to=NULL, lease_expires_at=NULL, updated_at=? WHERE id=?",
-                (now, tid),
-            )
+        released_ids = db._release_node_leases(conn, node_id, now)
 
         promoted_id: str | None = None
         if was_role == "coordinator":
-            candidates = conn.execute(
-                "SELECT * FROM nodes WHERE id != ? AND status NOT IN ('quota_exhausted', 'offline')",
-                (node_id,),
-            ).fetchall()
-            if candidates:
-                ranked = sorted(
-                    candidates,
-                    key=lambda r: (
-                        PROVIDER_COORD_RANK.get(r["provider"], 1),
-                        TIER_RANK.get(r["tier"], 1),
-                        1 if r["role"] == "coder" else 0,
-                    ),
-                    reverse=True,
-                )
-                winner = ranked[0]
-                promoted_id = winner["id"]
-                conn.execute(
-                    "UPDATE nodes SET role='coordinator', role_changed_unread=1 WHERE id=?",
-                    (promoted_id,),
-                )
-                db._insert_message(
-                    conn,
-                    sender_id="hub",
-                    recipient_id=promoted_id,
-                    kind="handoff",
-                    content=(
-                        f"AUTO-FAILOVER: @{node_id} reported {reason}. "
-                        f"@{promoted_id} has been promoted to Coordinator. "
-                        f"Released {len(released_ids)} task(s). Resume from current wave and board state."
-                    ),
-                )
-            else:
-                db._insert_message(
-                    conn,
-                    sender_id="hub",
-                    recipient_id=None,
-                    kind="system",
-                    content=f"ALERT: Coordinator @{node_id} reported {reason} and no healthy backup node is online.",
-                )
+            promoted_id = db._promote_backup_coordinator(
+                conn,
+                departed_id=node_id,
+                reason=reason,
+                released_count=len(released_ids),
+            )
         else:
             db._insert_message(
                 conn,
