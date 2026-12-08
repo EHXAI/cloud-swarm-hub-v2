@@ -1,10 +1,12 @@
-"""FastAPI application for Cloud Swarm Hub: REST API, instant wake long-poll, WebSocket live feed, MCP, and Dashboard."""
+"""FastAPI application for Cloud Swarm Hub v2: REST API, targeted wake broker, async reaper, WebSocket live feed, MCP, and Dashboard."""
 
 from __future__ import annotations
 
 import asyncio
+import os
 import secrets
 import time
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
@@ -19,8 +21,12 @@ from hub.mcp_server import handle_mcp_request
 from hub.models import (
     BoardMessageCreateRequest,
     BundleSubmissionRequest,
+    ContextEntryRequest,
+    DeliveryAckRequest,
     GoalCreateRequest,
     HeartbeatRequest,
+    JoinPromptRequest,
+    JoinPromptResponse,
     NodeRegisterRequest,
     PolicyUpdateRequest,
     QuotaExhaustedRequest,
@@ -34,21 +40,58 @@ DASHBOARD_DIR = Path(__file__).resolve().parent.parent / "dashboard"
 
 
 class LiveBroker:
-    """Manages WebSocket broadcasts and zero-delay wake notifications for sleeping agents."""
+    """Manages WebSocket broadcasts and targeted zero-delay wake notifications for sleeping agents."""
+
+    ROLE_TARGETS = frozenset({"coordinator", "coder", "verifier"})
 
     def __init__(self) -> None:
         self._ws_clients: set[WebSocket] = set()
         self._version: int = 0
         self._waiters: set[asyncio.Event] = set()
+        self._channel_versions: dict[str, int] = {}
+        self._channel_waiters: dict[str, set[asyncio.Event]] = {}
 
     @property
     def version(self) -> int:
         return self._version
 
-    def notify_change(self) -> None:
+    def _normalize_target_channel(self, target: str) -> str:
+        t = target.strip().lower().lstrip("@")
+        if t == "all":
+            return "all"
+        if t.startswith(("agent:", "role:")):
+            return t
+        if t in self.ROLE_TARGETS:
+            return f"role:{t}"
+        return f"agent:{t}"
+
+    def notify_targets(self, targets: set[str] | None = None) -> None:
         self._version += 1
         for ev in list(self._waiters):
             ev.set()
+
+        if targets is None:
+            self._channel_versions["all"] = self._version
+            for waiters in list(self._channel_waiters.values()):
+                for ev in list(waiters):
+                    ev.set()
+            return
+
+        channels = {self._normalize_target_channel(t) for t in targets if t and t.strip()}
+        if "all" in channels:
+            self._channel_versions["all"] = self._version
+            for waiters in list(self._channel_waiters.values()):
+                for ev in list(waiters):
+                    ev.set()
+            return
+
+        for ch in channels:
+            self._channel_versions[ch] = self._version
+            for ev in list(self._channel_waiters.get(ch, ())):
+                ev.set()
+
+    def notify_change(self) -> None:
+        self.notify_targets(targets=None)
 
     async def wait_for_change(self, since_version: int, timeout: float) -> bool:
         if self._version > since_version:
@@ -65,6 +108,39 @@ class LiveBroker:
         finally:
             self._waiters.discard(ev)
 
+    async def wait_for_agent(
+        self,
+        agent_id: str,
+        role: str,
+        since_version: int,
+        timeout: float,
+    ) -> bool:
+        my_channels = {
+            f"agent:{agent_id.strip().lower()}",
+            f"role:{role.strip().lower()}",
+            "all",
+        }
+        if any(self._channel_versions.get(ch, 0) > since_version for ch in my_channels):
+            return True
+
+        ev = asyncio.Event()
+        for ch in my_channels:
+            self._channel_waiters.setdefault(ch, set()).add(ev)
+        try:
+            if any(self._channel_versions.get(ch, 0) > since_version for ch in my_channels):
+                return True
+            await asyncio.wait_for(ev.wait(), timeout=timeout)
+            return True
+        except asyncio.TimeoutError:
+            return False
+        finally:
+            for ch in my_channels:
+                bucket = self._channel_waiters.get(ch)
+                if bucket is not None:
+                    bucket.discard(ev)
+                    if not bucket:
+                        self._channel_waiters.pop(ch, None)
+
     async def connect(self, ws: WebSocket) -> None:
         await ws.accept()
         self._ws_clients.add(ws)
@@ -72,8 +148,13 @@ class LiveBroker:
     def disconnect(self, ws: WebSocket) -> None:
         self._ws_clients.discard(ws)
 
-    async def broadcast(self, event_type: str, state_payload: dict[str, Any]) -> None:
-        self.notify_change()
+    async def broadcast(
+        self,
+        event_type: str,
+        state_payload: dict[str, Any],
+        targets: set[str] | None = None,
+    ) -> None:
+        self.notify_targets(targets=targets)
         if not self._ws_clients:
             return
         message = {"type": event_type, "version": self._version, "state": state_payload}
@@ -98,9 +179,87 @@ def _extract_token(
     return None
 
 
+def _build_join_prompt(req: JoinPromptRequest, cfg: HubConfig) -> JoinPromptResponse:
+    ssh_target = os.environ.get("SWARM_SSH_TARGET", "").strip()
+    if not ssh_target:
+        host_hint = os.environ.get("SWARM_PUBLIC_HOST", "").strip()
+        if not host_hint:
+            host_hint = cfg.host if cfg.host not in ("0.0.0.0", "127.0.0.1", "") else "<VPS_IP>"
+        ssh_target = f"swarm@{host_hint}"
+
+    tier = req.tier or ("fast" if req.provider == "muse" else "high")
+    max_slots_arg = f" --max-slots {req.max_slots}" if req.max_slots is not None else ""
+
+    if req.provider == "muse":
+        slots = req.max_slots if req.max_slots is not None else 1
+        cli_snippet = (
+            f"python3 skills/swarm-teamwork/scripts/swarm_client.py register "
+            f"--id {req.agent_id} --provider muse --tier {tier} --role {req.role} --max-slots {slots}"
+        )
+        prompt = (
+            "Join the Cloud Swarm Hub as a full-feature Coder using the `swarm-teamwork` skill, and run in a persistent autonomous loop.\n\n"
+            "1. Ensure `skills/swarm-teamwork/scripts/muse_workspace.py` exists locally (or clone `https://github.com/EHXAI/cloud-swarm-hub-v2.git` into `/tmp/swarm-hub`).\n"
+            "2. Export connection parameters:\n"
+            f'   export SWARM_SSH_TARGET="{ssh_target}"\n'
+            '   export SWARM_SSH_PASSWORD="<SWARM_SSH_PASSWORD>"\n'
+            f"3. Register with `--id {req.agent_id}`:\n"
+            f"   {cli_snippet}\n"
+            '   export SWARM_AGENT_ID="<id returned by register>"\n'
+            "4. Loop forever: run `python3 <scripts>/swarm_wait.py --agent \"$SWARM_AGENT_ID\" --mode single --auto-ack`, "
+            "pull snapshot via `muse_workspace.py pull --agent \"$SWARM_AGENT_ID\" --workdir ./muse_work`, "
+            "check `context-list`, implement strictly inside `owned_paths`, test locally, and deliver via `muse_workspace.py push`."
+        )
+    elif req.provider in ("claude", "gpt", "custom"):
+        cli_snippet = (
+            f"python3 skills/swarm-teamwork/scripts/swarm_client.py register "
+            f"--id {req.agent_id} --provider {req.provider} --tier {tier} --role {req.role}{max_slots_arg}"
+        )
+        prompt = (
+            "Connect to the `cloud-swarm-hub` MCP server (or CLI via Locked SSH-RPC) using the `swarm-teamwork` skill.\n"
+            f'1. Call `register_node` with `id: "{req.agent_id}"`, `provider: "{req.provider}"`, `tier: "{tier}"`, `role: "{req.role}"` '
+            f"(or run `{cli_snippet}`) and record your allocated agent ID.\n"
+            "2. Loop: call `get_next_work`, check `get_context`, work strictly within `owned_paths`, call `ack_delivery` when `delivery_id` is present, "
+            "and use `post_message` (`@coordinator` / `@verifier`) to collaborate."
+        )
+    else:
+        cli_snippet = (
+            f"python3 skills/swarm-teamwork/scripts/swarm_client.py register "
+            f"--id {req.agent_id} --provider {req.provider} --tier {tier} --role {req.role}{max_slots_arg}"
+        )
+        prompt = (
+            "/goal\n"
+            "Join the Cloud Swarm Hub using the `swarm-teamwork` skill.\n\n"
+            "1. Ensure `skills/swarm-teamwork/scripts/swarm_client.py` exists locally (or clone `https://github.com/EHXAI/cloud-swarm-hub-v2.git` into `/tmp/swarm-hub`).\n"
+            "2. Export connection parameters:\n"
+            f'   export SWARM_SSH_TARGET="{ssh_target}"\n'
+            '   export SWARM_SSH_PASSWORD="<SWARM_SSH_PASSWORD>"\n'
+            f'   export SWARM_PROVIDER="{req.provider}"\n'
+            f'   export SWARM_ROLE="{req.role}"\n'
+            f"3. Register (`{cli_snippet}`), export the returned `id` as `SWARM_AGENT_ID`, and read ONLY the playbook matching your assigned `role`.\n"
+            "4. Check `context-list`, work strictly inside `owned_paths` on isolated `swarm/<agent>/<task>` branches, and coordinate via `@coordinator` / `@verifier`.\n"
+            '5. Whenever idle or after submitting work, run `python3 <scripts>/swarm_wait.py --agent "$SWARM_AGENT_ID" --auto-ack` in the background and end your turn immediately.'
+        )
+
+    return JoinPromptResponse(
+        provider=req.provider,
+        role=req.role,
+        agent_id=req.agent_id,
+        prompt=prompt,
+        cli_snippet=cli_snippet,
+    )
+
+
 def create_app(config: HubConfig | None = None) -> FastAPI:
     cfg = config or load_config()
-    db = SwarmDB(cfg.db_path, default_policy=cfg.routing_policy, lease_seconds=cfg.lease_seconds)  # type: ignore[arg-type]
+    db = SwarmDB(
+        cfg.db_path,
+        default_policy=cfg.routing_policy,  # type: ignore[arg-type]
+        lease_seconds=cfg.lease_seconds,
+        offline_after_seconds=cfg.offline_after_seconds,
+        bundle_offline_after_seconds=cfg.bundle_offline_after_seconds,
+        ack_timeout_seconds=cfg.ack_timeout_seconds,
+        verifier_ratio=cfg.verifier_ratio,
+    )
     git_sync = GitSyncManager(
         repo_dir=cfg.repo_dir,
         worktree_dir=cfg.worktree_dir,
@@ -112,12 +271,64 @@ def create_app(config: HubConfig | None = None) -> FastAPI:
     secret_slug = cfg.dashboard_path.strip("/")
     stealth_mode = bool(secret_slug)
 
+    def _run_reclaim_cycle() -> bool:
+        r1 = db.reclaim_unacked_deliveries()
+        r2 = db.reclaim_expired_leases()
+        r3 = db.reclaim_stale_nodes()
+        return bool(r1 or r2 or r3)
+
+    def build_state_snapshot() -> dict[str, Any]:
+        _run_reclaim_cycle()
+        repo_configured = git_sync.is_configured()
+        return {
+            "routing_policy": db.get_routing_policy(),
+            "repo_configured": repo_configured,
+            "repo_info": git_sync.repo_info(),
+            "goals": [g.model_dump() for g in db.list_goals()],
+            "nodes": [n.model_dump() for n in db.list_nodes()],
+            "tasks": [t.model_dump() for t in db.list_tasks()],
+            "bundles": [b.model_dump() for b in db.list_bundles(limit=30)],
+            "messages": [m.model_dump() for m in db.list_messages(limit=120)],
+            "context": [c.model_dump() for c in db.list_context()],
+            "metrics": db.get_metrics(repo_configured).model_dump(),
+        }
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        async def _reaper_loop() -> None:
+            while True:
+                await asyncio.sleep(30.0)
+                try:
+                    changed = await asyncio.to_thread(_run_reclaim_cycle)
+                    if changed:
+                        snap = await asyncio.to_thread(build_state_snapshot)
+                        await broker.broadcast(
+                            "reaper_reclaimed",
+                            snap,
+                            targets={"coordinator", "coder", "verifier"},
+                        )
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    pass
+
+        reaper_task = asyncio.create_task(_reaper_loop())
+        try:
+            yield
+        finally:
+            reaper_task.cancel()
+            try:
+                await reaper_task
+            except asyncio.CancelledError:
+                pass
+
     app = FastAPI(
         title="Cloud Swarm Hub",
-        version="1.0.0",
+        version="2.0.0",
         docs_url=None if stealth_mode else "/docs",
         redoc_url=None if stealth_mode else "/redoc",
         openapi_url=None if stealth_mode else "/openapi.json",
+        lifespan=lifespan,
     )
     app.state.config = cfg
     app.state.db = db
@@ -131,18 +342,6 @@ def create_app(config: HubConfig | None = None) -> FastAPI:
         provided = _extract_token(x_swarm_token, authorization)
         if not provided or not secrets.compare_digest(provided, cfg.api_token):
             raise HTTPException(status_code=401, detail="Invalid or missing SWARM_API_TOKEN.")
-
-    def build_state_snapshot() -> dict[str, Any]:
-        db.reclaim_expired_leases()
-        return {
-            "routing_policy": db.get_routing_policy(),
-            "repo_configured": git_sync.is_configured(),
-            "goals": [g.model_dump() for g in db.list_goals()],
-            "nodes": [n.model_dump() for n in db.list_nodes()],
-            "tasks": [t.model_dump() for t in db.list_tasks()],
-            "bundles": [b.model_dump() for b in db.list_bundles(limit=30)],
-            "messages": [m.model_dump() for m in db.list_messages(limit=120)],
-        }
 
     # ---------- Static Dashboard (Secret URL Path when SWARM_DASHBOARD_PATH is set) ----------
     static_mount = f"/{secret_slug}/static" if stealth_mode else "/static"
@@ -180,56 +379,103 @@ def create_app(config: HubConfig | None = None) -> FastAPI:
                 raise HTTPException(status_code=404, detail="Not Found")
         return {
             "status": "ok",
-            "version": "1.0.0",
+            "version": "2.0.0",
             "routing_policy": db.get_routing_policy(),
             "repo_configured": git_sync.is_configured(),
         }
 
-    # ---------- State & Routing Policy ----------
+    # ---------- State, Metrics & Routing Policy ----------
     @app.get("/api/state", dependencies=[Depends(require_auth)])
     async def get_state() -> dict[str, Any]:
-        return build_state_snapshot()
+        return await asyncio.to_thread(build_state_snapshot)
+
+    @app.get("/api/metrics", dependencies=[Depends(require_auth)])
+    async def get_metrics() -> dict[str, Any]:
+        metrics = await asyncio.to_thread(db.get_metrics, git_sync.is_configured())
+        return metrics.model_dump()
 
     @app.patch("/api/policy", dependencies=[Depends(require_auth)])
     async def update_policy(req: PolicyUpdateRequest) -> dict[str, Any]:
-        policy = db.set_routing_policy(req.routing_policy)
-        await broker.broadcast("policy_updated", build_state_snapshot())
+        policy = await asyncio.to_thread(db.set_routing_policy, req.routing_policy)
+        await broker.broadcast(
+            "policy_updated",
+            await asyncio.to_thread(build_state_snapshot),
+            targets={"coder", "coordinator"},
+        )
         return {"routing_policy": policy}
 
     # ---------- Goals ----------
     @app.post("/api/goals", dependencies=[Depends(require_auth)])
     async def create_goal(req: GoalCreateRequest) -> dict[str, Any]:
-        goal = db.create_goal(req.title, req.description, req.repo_url)
-        await broker.broadcast("goal_created", build_state_snapshot())
+        goal = await asyncio.to_thread(db.create_goal, req.title, req.description, req.repo_url)
+        await broker.broadcast(
+            "goal_created",
+            await asyncio.to_thread(build_state_snapshot),
+            targets={"coordinator"},
+        )
         return goal.model_dump()
 
     @app.get("/api/goals", dependencies=[Depends(require_auth)])
     async def list_goals() -> list[dict[str, Any]]:
-        return [g.model_dump() for g in db.list_goals()]
+        goals = await asyncio.to_thread(db.list_goals)
+        return [g.model_dump() for g in goals]
 
     @app.patch("/api/goals/{goal_id}", dependencies=[Depends(require_auth)])
     async def update_goal(goal_id: str, status: str = Query(..., pattern="^(active|completed|paused)$")) -> dict[str, Any]:
-        updated = db.update_goal_status(goal_id, status)
+        updated = await asyncio.to_thread(db.update_goal_status, goal_id, status)
         if not updated:
             raise HTTPException(status_code=404, detail="Goal not found.")
-        await broker.broadcast("goal_updated", build_state_snapshot())
+        await broker.broadcast(
+            "goal_updated",
+            await asyncio.to_thread(build_state_snapshot),
+            targets={"coordinator"},
+        )
         return updated.model_dump()
 
-    # ---------- Nodes & Auto-Roster ----------
+    # ---------- Nodes, Auto-Roster, Drain & Join Prompts ----------
     @app.post("/api/nodes/register", dependencies=[Depends(require_auth)])
     async def register_node(req: NodeRegisterRequest) -> dict[str, Any]:
-        node = db.register_node(req)
-        await broker.broadcast("node_registered", build_state_snapshot())
+        node = await asyncio.to_thread(db.register_node, req)
+        await broker.broadcast(
+            "node_registered",
+            await asyncio.to_thread(build_state_snapshot),
+            targets={node.id},
+        )
         return node.model_dump()
 
     @app.get("/api/nodes", dependencies=[Depends(require_auth)])
     async def list_nodes() -> list[dict[str, Any]]:
-        return [n.model_dump() for n in db.list_nodes()]
+        nodes = await asyncio.to_thread(db.list_nodes)
+        return [n.model_dump() for n in nodes]
+
+    @app.delete("/api/nodes/{node_id}", dependencies=[Depends(require_auth)])
+    async def delete_node(node_id: str) -> dict[str, bool]:
+        deleted = await asyncio.to_thread(db.delete_node, node_id)
+        if not deleted:
+            raise HTTPException(status_code=404, detail="Node not found.")
+        await broker.broadcast(
+            "node_deleted",
+            await asyncio.to_thread(build_state_snapshot),
+            targets={"coordinator", "coder", "verifier"},
+        )
+        return {"deleted": True}
+
+    @app.post("/api/nodes/{node_id}/drain", dependencies=[Depends(require_auth)])
+    async def drain_node(node_id: str) -> dict[str, Any]:
+        node = await asyncio.to_thread(db.set_node_status, node_id, "draining")
+        if not node:
+            raise HTTPException(status_code=404, detail="Node not found.")
+        await broker.broadcast(
+            "node_draining",
+            await asyncio.to_thread(build_state_snapshot),
+            targets={node_id},
+        )
+        return node.model_dump()
 
     @app.post("/api/nodes/{node_id}/heartbeat", dependencies=[Depends(require_auth)])
     async def heartbeat(node_id: str, req: HeartbeatRequest | None = None) -> dict[str, Any]:
         body = req or HeartbeatRequest()
-        node = db.heartbeat(node_id, status=body.status, extend_lease=body.extend_lease)
+        node = await asyncio.to_thread(db.heartbeat, node_id, status=body.status, extend_lease=body.extend_lease)
         if not node:
             raise HTTPException(status_code=404, detail="Node not found.")
         return node.model_dump()
@@ -238,20 +484,54 @@ def create_app(config: HubConfig | None = None) -> FastAPI:
     async def quota_exhausted(node_id: str, req: QuotaExhaustedRequest | None = None) -> dict[str, Any]:
         body = req or QuotaExhaustedRequest()
         try:
-            result = handle_quota_exhausted(db, node_id, reason=body.reason)
+            result = await asyncio.to_thread(handle_quota_exhausted, db, node_id, reason=body.reason)
         except ValueError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
-        await broker.broadcast("failover", build_state_snapshot())
+        targets: set[str] = {node_id}
+        promoted = result.get("promoted_coordinator")
+        if isinstance(promoted, str) and promoted:
+            targets.add(promoted)
+        if result.get("released_tasks"):
+            targets.add("coder")
+        await broker.broadcast("failover", await asyncio.to_thread(build_state_snapshot), targets=targets)
         return result
+
+    @app.post("/api/join-prompt", dependencies=[Depends(require_auth)])
+    async def join_prompt(req: JoinPromptRequest) -> dict[str, Any]:
+        return _build_join_prompt(req, cfg).model_dump()
+
+    # ---------- Delivery Acks ----------
+    @app.post("/api/deliveries/ack", dependencies=[Depends(require_auth)])
+    async def ack_delivery(req: DeliveryAckRequest) -> dict[str, bool]:
+        acked = await asyncio.to_thread(db.ack_delivery, req.agent_id, req.delivery_id)
+        if acked:
+            await broker.broadcast(
+                "delivery_acked",
+                await asyncio.to_thread(build_state_snapshot),
+                targets=set(),
+            )
+        return {"acked": acked}
 
     # ---------- Tasks ----------
     @app.post("/api/tasks", dependencies=[Depends(require_auth)])
     async def create_tasks(req: TaskBulkCreateRequest) -> dict[str, Any]:
         try:
-            tasks = db.create_tasks_bulk(req.goal_id, req.created_by, req.tasks)
+            tasks = await asyncio.to_thread(
+                db.create_tasks_bulk,
+                req.goal_id,
+                req.created_by,
+                req.tasks,
+                allow_same_wave_overlap=req.allow_same_wave_overlap,
+            )
         except ValueError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
-        await broker.broadcast("tasks_created", build_state_snapshot())
+            msg = str(exc)
+            code = 404 if "not found" in msg.lower() else 400
+            raise HTTPException(status_code=code, detail=msg) from exc
+        await broker.broadcast(
+            "tasks_created",
+            await asyncio.to_thread(build_state_snapshot),
+            targets={"coder"},
+        )
         return {"tasks": [t.model_dump() for t in tasks]}
 
     @app.get("/api/tasks", dependencies=[Depends(require_auth)])
@@ -259,23 +539,53 @@ def create_app(config: HubConfig | None = None) -> FastAPI:
         goal_id: str | None = Query(default=None),
         status: str | None = Query(default=None),
     ) -> list[dict[str, Any]]:
-        db.reclaim_expired_leases()
-        return [t.model_dump() for t in db.list_tasks(goal_id=goal_id, status=status)]
+        await asyncio.to_thread(db.reclaim_expired_leases)
+        tasks = await asyncio.to_thread(db.list_tasks, goal_id=goal_id, status=status)
+        return [t.model_dump() for t in tasks]
 
     @app.patch("/api/tasks/{task_id}", dependencies=[Depends(require_auth)])
     async def update_task(task_id: str, req: TaskUpdateRequest) -> dict[str, Any]:
-        updated = db.update_task(
+        updated = await asyncio.to_thread(
+            db.update_task,
             task_id=task_id,
             status=req.status,
             branch_name=req.branch_name,
             result_summary=req.result_summary,
             feedback=req.feedback,
             assigned_to=req.assigned_to,
+            reviewer_id=req.reviewer_id,
         )
         if not updated:
             raise HTTPException(status_code=404, detail="Task not found.")
-        await broker.broadcast("task_updated", build_state_snapshot())
+
+        targets: set[str] = set()
+        if updated.status == "review":
+            targets.update({"verifier", "coordinator"})
+        elif updated.status == "failed":
+            targets.add("coordinator")
+            if updated.assigned_to:
+                targets.add(updated.assigned_to)
+        elif updated.status == "done":
+            targets.update({"coder", "coordinator"})
+        elif updated.status == "pending":
+            targets.add("coder")
+        else:
+            targets.add("coordinator")
+
+        await broker.broadcast("task_updated", await asyncio.to_thread(build_state_snapshot), targets=targets)
         return updated.model_dump()
+
+    @app.delete("/api/tasks/{task_id}", dependencies=[Depends(require_auth)])
+    async def delete_task(task_id: str) -> dict[str, bool]:
+        deleted = await asyncio.to_thread(db.delete_task, task_id)
+        if not deleted:
+            raise HTTPException(status_code=404, detail="Task not found.")
+        await broker.broadcast(
+            "task_deleted",
+            await asyncio.to_thread(build_state_snapshot),
+            targets={"coordinator", "coder"},
+        )
+        return {"deleted": True}
 
     # ---------- Smart Work Claim & Reactive Long-Poll ----------
     @app.get("/api/next", dependencies=[Depends(require_auth)])
@@ -285,18 +595,30 @@ def create_app(config: HubConfig | None = None) -> FastAPI:
         include_workspace: bool = Query(default=False),
     ) -> dict[str, Any]:
         try:
-            res = claim_next_work(
+            res = await asyncio.to_thread(
+                claim_next_work,
                 db=db,
                 agent_id=agent_id,
                 mode=mode,
                 include_workspace=include_workspace,
-                git_sync=git_sync,
+                git_sync=None,
                 claim=True,
             )
         except ValueError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+        if res.actionable and include_workspace and git_sync.is_configured():
+            res.workspace = await asyncio.to_thread(
+                git_sync.export_workspace_snapshot,
+                max_total_bytes=cfg.max_snapshot_bytes,
+            )
+
         if res.actionable:
-            await broker.broadcast("work_claimed", build_state_snapshot())
+            await broker.broadcast(
+                "work_claimed",
+                await asyncio.to_thread(build_state_snapshot),
+                targets=set(),
+            )
         return res.model_dump()
 
     @app.get("/api/wait/{agent_id}", dependencies=[Depends(require_auth)])
@@ -310,41 +632,58 @@ def create_app(config: HubConfig | None = None) -> FastAPI:
         while True:
             version_before = broker.version
             try:
-                res = claim_next_work(
+                res = await asyncio.to_thread(
+                    claim_next_work,
                     db=db,
                     agent_id=agent_id,
                     mode=mode,
                     include_workspace=include_workspace,
-                    git_sync=git_sync,
+                    git_sync=None,
                     claim=True,
                 )
             except ValueError as exc:
                 raise HTTPException(status_code=404, detail=str(exc)) from exc
 
+            if res.actionable and include_workspace and git_sync.is_configured():
+                res.workspace = await asyncio.to_thread(
+                    git_sync.export_workspace_snapshot,
+                    max_total_bytes=cfg.max_snapshot_bytes,
+                )
+
             if res.actionable or res.reason == "quota_exhausted":
                 if res.actionable:
-                    await broker.broadcast("work_claimed", build_state_snapshot())
+                    await broker.broadcast(
+                        "work_claimed",
+                        await asyncio.to_thread(build_state_snapshot),
+                        targets=set(),
+                    )
                 return res.model_dump()
 
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 return res.model_dump()
 
-            await broker.wait_for_change(version_before, timeout=min(remaining, 10.0))
+            await broker.wait_for_agent(
+                agent_id=agent_id,
+                role=res.role,
+                since_version=version_before,
+                timeout=min(remaining, 10.0),
+            )
 
     # ---------- Muse Full-Coding Bundles & Workspace Snapshot ----------
     @app.post("/api/submit_bundle", dependencies=[Depends(require_auth)])
     async def submit_bundle(req: BundleSubmissionRequest) -> dict[str, Any]:
         owned_paths: list[str] = []
         for tid in req.task_ids:
-            task = db.get_task(tid)
+            task = await asyncio.to_thread(db.get_task, tid)
             if not task:
                 raise HTTPException(status_code=404, detail=f"Task '{tid}' not found.")
             owned_paths.extend(task.owned_paths)
 
         bundle_id = short_id("bundle")
         try:
-            apply_res = git_sync.apply_bundle(
+            apply_res = await asyncio.to_thread(
+                git_sync.apply_bundle,
                 bundle_id=bundle_id,
                 agent_id=req.agent_id,
                 task_ids=req.task_ids,
@@ -355,7 +694,8 @@ def create_app(config: HubConfig | None = None) -> FastAPI:
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-        record = db.record_bundle(
+        record = await asyncio.to_thread(
+            db.record_bundle,
             bundle_id=bundle_id,
             agent_id=req.agent_id,
             task_ids=req.task_ids,
@@ -369,44 +709,97 @@ def create_app(config: HubConfig | None = None) -> FastAPI:
             test_output=req.test_output,
             board_message=req.board_message,
         )
-        await broker.broadcast("bundle_submitted", build_state_snapshot())
+        targets = {"verifier", "coordinator"} if record.syntax_ok else {req.agent_id, "coordinator"}
+        await broker.broadcast("bundle_submitted", await asyncio.to_thread(build_state_snapshot), targets=targets)
         return record.model_dump()
 
     @app.get("/api/bundles", dependencies=[Depends(require_auth)])
     async def list_bundles(limit: int = Query(default=30, ge=1, le=200)) -> list[dict[str, Any]]:
-        return [b.model_dump() for b in db.list_bundles(limit=limit)]
+        bundles = await asyncio.to_thread(db.list_bundles, limit=limit)
+        return [b.model_dump() for b in bundles]
+
+    @app.get("/api/bundles/{bundle_id}", dependencies=[Depends(require_auth)])
+    async def get_bundle(bundle_id: str) -> dict[str, Any]:
+        bundle = await asyncio.to_thread(db.get_bundle_detail, bundle_id)
+        if not bundle:
+            raise HTTPException(status_code=404, detail="Bundle not found.")
+        return bundle.model_dump()
 
     @app.get("/api/workspace/snapshot", dependencies=[Depends(require_auth)])
-    async def workspace_snapshot() -> dict[str, Any]:
-        snap = git_sync.export_workspace_snapshot()
+    async def workspace_snapshot(
+        include_paths: str | None = Query(default=None),
+    ) -> dict[str, Any]:
+        paths = [p.strip() for p in include_paths.split(",") if p.strip()] if include_paths else None
+        snap = await asyncio.to_thread(
+            git_sync.export_workspace_snapshot,
+            max_total_bytes=cfg.max_snapshot_bytes,
+            include_paths=paths,
+        )
         if snap is None:
             return {"configured": False, "workspace": None}
         return {"configured": True, "workspace": snap.model_dump()}
 
+    # ---------- Shared Blackboard Context ----------
+    @app.get("/api/context", dependencies=[Depends(require_auth)])
+    async def list_context() -> list[dict[str, Any]]:
+        entries = await asyncio.to_thread(db.list_context)
+        return [c.model_dump() for c in entries]
+
+    @app.get("/api/context/{key}", dependencies=[Depends(require_auth)])
+    async def get_context_entry(key: str) -> dict[str, Any]:
+        entry = await asyncio.to_thread(db.get_context, key)
+        if not entry:
+            raise HTTPException(status_code=404, detail="Context entry not found.")
+        return entry.model_dump()
+
+    @app.put("/api/context/{key}", dependencies=[Depends(require_auth)])
+    async def set_context_entry(key: str, req: ContextEntryRequest) -> dict[str, Any]:
+        entry = await asyncio.to_thread(db.set_context, key, req.value, req.updated_by)
+        await broker.broadcast("context_updated", await asyncio.to_thread(build_state_snapshot), targets=set())
+        return entry.model_dump()
+
+    @app.delete("/api/context/{key}", dependencies=[Depends(require_auth)])
+    async def delete_context_entry(key: str) -> dict[str, bool]:
+        deleted = await asyncio.to_thread(db.delete_context, key)
+        if not deleted:
+            raise HTTPException(status_code=404, detail="Context entry not found.")
+        await broker.broadcast("context_deleted", await asyncio.to_thread(build_state_snapshot), targets=set())
+        return {"deleted": True}
+
     # ---------- Shared Board Messages ----------
     @app.post("/api/messages", dependencies=[Depends(require_auth)])
     async def post_message(req: BoardMessageCreateRequest) -> dict[str, Any]:
-        msg = db.post_message(
+        msg = await asyncio.to_thread(
+            db.post_message,
             sender_id=req.sender_id,
             content=req.content,
             recipient_id=req.recipient_id,
             kind=req.kind,
         )
-        await broker.broadcast("message_posted", build_state_snapshot())
+        targets: set[str] = {m.strip().lower() for m in msg.mentions if m.strip()}
+        if msg.recipient_id:
+            targets.add(msg.recipient_id.strip().lower())
+        await broker.broadcast("message_posted", await asyncio.to_thread(build_state_snapshot), targets=targets)
         return msg.model_dump()
 
     @app.get("/api/messages", dependencies=[Depends(require_auth)])
     async def list_messages(limit: int = Query(default=100, ge=1, le=500)) -> list[dict[str, Any]]:
-        return [m.model_dump() for m in db.list_messages(limit=limit)]
+        msgs = await asyncio.to_thread(db.list_messages, limit=limit)
+        return [m.model_dump() for m in msgs]
 
     # ---------- Live Role Swap ----------
     @app.post("/api/roles/swap", dependencies=[Depends(require_auth)])
     async def swap_roles(req: RoleSwapRequest) -> dict[str, Any]:
         try:
-            nodes = db.swap_roles(req.node_a, req.node_b, req.new_role)
+            nodes = await asyncio.to_thread(db.swap_roles, req.node_a, req.node_b, req.new_role)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        await broker.broadcast("roles_swapped", build_state_snapshot())
+        targets: set[str] = {req.node_a}
+        if req.node_b:
+            targets.add(req.node_b)
+        if req.new_role == "coordinator":
+            targets.add("coordinator")
+        await broker.broadcast("roles_swapped", await asyncio.to_thread(build_state_snapshot), targets=targets)
         return {"nodes": [n.model_dump() for n in nodes]}
 
     # ---------- Remote MCP Endpoint ----------
@@ -416,9 +809,13 @@ def create_app(config: HubConfig | None = None) -> FastAPI:
             payload = await request.json()
         except Exception as exc:
             raise HTTPException(status_code=400, detail="Invalid JSON payload.") from exc
-        response, changed = handle_mcp_request(payload, db=db, git_sync=git_sync)
+        response, changed = await asyncio.to_thread(handle_mcp_request, payload, db=db, git_sync=git_sync)
         if changed:
-            await broker.broadcast("mcp_action", build_state_snapshot())
+            await broker.broadcast(
+                "mcp_action",
+                await asyncio.to_thread(build_state_snapshot),
+                targets={"coordinator", "coder", "verifier"},
+            )
         return JSONResponse(content=response)
 
     # ---------- Live Dashboard WebSocket ----------
@@ -435,7 +832,8 @@ def create_app(config: HubConfig | None = None) -> FastAPI:
 
         await broker.connect(ws)
         try:
-            await ws.send_json({"type": "snapshot", "version": broker.version, "state": build_state_snapshot()})
+            snap = await asyncio.to_thread(build_state_snapshot)
+            await ws.send_json({"type": "snapshot", "version": broker.version, "state": snap})
             while True:
                 # Keepalive / optional ping from client
                 text = await ws.receive_text()
