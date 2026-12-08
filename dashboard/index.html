@@ -22,6 +22,74 @@
     </div>
   </div>
 
+
+  <!-- Add Agent Generator Modal -->
+  <div id="add-agent-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="add-agent-title">
+    <div class="modal-card modal-wide">
+      <div class="panel-head">
+        <h2 id="add-agent-title" data-i18n="addAgentTitle">Add Agent</h2>
+        <button type="button" id="btn-close-add-agent" class="btn btn-ghost" data-i18n="closeBtn">Close</button>
+      </div>
+      <p class="muted" data-i18n="addAgentSubtitle">Generate a ready-to-paste join prompt. Default ID "auto" scales to unlimited agents with zero manual numbering.</p>
+      <form id="add-agent-form" class="form-grid">
+        <label class="field-label"><span data-i18n="providerLabel">Provider</span>
+          <select id="aa-provider">
+            <option value="antigravity">antigravity</option>
+            <option value="muse" selected>muse</option>
+            <option value="claude">claude</option>
+            <option value="gemini">gemini</option>
+            <option value="gpt">gpt</option>
+            <option value="custom">custom</option>
+          </select>
+        </label>
+        <label class="field-label"><span data-i18n="roleLabel">Role</span>
+          <select id="aa-role">
+            <option value="auto" selected>auto</option>
+            <option value="coordinator">coordinator</option>
+            <option value="coder">coder</option>
+            <option value="verifier">verifier</option>
+          </select>
+        </label>
+        <label class="field-label"><span data-i18n="tierLabel">Tier</span>
+          <select id="aa-tier">
+            <option value="high">high</option>
+            <option value="medium">medium</option>
+            <option value="fast" selected>fast</option>
+          </select>
+        </label>
+        <label class="field-label"><span data-i18n="maxSlotsLabel">Max Slots</span>
+          <input id="aa-slots" type="number" min="1" max="20" value="1" />
+        </label>
+        <label class="field-label"><span data-i18n="agentIdLabel">Agent ID (auto = unlimited)</span>
+          <input id="aa-agent-id" type="text" value="auto" />
+        </label>
+        <button type="submit" class="btn btn-primary" data-i18n="generatePromptBtn">Generate Prompt</button>
+      </form>
+      <label class="field-label" for="aa-prompt" data-i18n="joinPromptLabel">Join Prompt</label>
+      <textarea id="aa-prompt" rows="10" readonly dir="ltr"></textarea>
+      <div class="modal-actions">
+        <span id="aa-status" class="muted"></span>
+        <button type="button" id="btn-copy-prompt" class="btn btn-primary" data-i18n="copyBtn">Copy Prompt</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Bundle Inspector Modal -->
+  <div id="bundle-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="bundle-title">
+    <div class="modal-card modal-wide">
+      <div class="panel-head">
+        <h2 id="bundle-title" data-i18n="bundleTitle">Bundle</h2>
+        <button type="button" id="btn-close-bundle" class="btn btn-ghost" data-i18n="closeBtn">Close</button>
+      </div>
+      <div id="bundle-meta" class="node-tags"></div>
+      <p id="bundle-summary" class="task-desc"></p>
+      <h3 data-i18n="bundleFiles">Files</h3>
+      <div id="bundle-files" class="bundle-files"></div>
+      <h3 data-i18n="testOutputLabel">Test Output</h3>
+      <pre id="bundle-test-output" class="test-output" dir="ltr"></pre>
+    </div>
+  </div>
+
   <!-- Top Navigation Bar -->
   <header class="topbar">
     <div class="topbar-brand">
@@ -40,6 +108,7 @@
         <button type="button" class="policy-btn" data-lang="en" id="lang-en">EN</button>
         <button type="button" class="policy-btn" data-lang="fa" id="lang-fa">فارسی</button>
       </div>
+      <button type="button" id="btn-add-agent" class="btn btn-primary" data-i18n="addAgentBtn">+ Add Agent</button>
       <button type="button" id="btn-token" class="btn btn-ghost" data-i18n="tokenBtn">Token</button>
     </div>
   </header>
@@ -88,6 +157,36 @@
             <h2 id="roster-heading" data-i18n="teamRoster">Team Roster</h2>
             <span id="roster-count" class="meta-tag mono">0 nodes</span>
           </div>
+          <div class="roster-controls">
+            <input id="roster-search" type="search" data-i18n-placeholder="rosterSearchPh" placeholder="Search id, name, tags..." />
+            <div class="filter-row">
+              <select id="roster-role-filter" aria-label="Role filter">
+                <option value="all" data-i18n="filterAllRoles">All roles</option>
+                <option value="coordinator">coordinator</option>
+                <option value="coder">coder</option>
+                <option value="verifier">verifier</option>
+              </select>
+              <select id="roster-provider-filter" aria-label="Provider filter">
+                <option value="all" data-i18n="filterAllProviders">All providers</option>
+                <option value="antigravity">antigravity</option>
+                <option value="muse">muse</option>
+                <option value="claude">claude</option>
+                <option value="gemini">gemini</option>
+                <option value="gpt">gpt</option>
+                <option value="custom">custom</option>
+              </select>
+              <select id="roster-status-filter" aria-label="Status filter">
+                <option value="all" data-i18n="filterAllStatuses">All statuses</option>
+                <option value="online">online</option>
+                <option value="working">working</option>
+                <option value="sleeping">sleeping</option>
+                <option value="draining">draining</option>
+                <option value="offline">offline</option>
+                <option value="quota_exhausted">quota_exhausted</option>
+              </select>
+              <button type="button" id="btn-compact" class="btn btn-secondary" data-i18n="compactBtn">Compact Grid</button>
+            </div>
+          </div>
           <div id="roster-list" class="roster-list">
             <div class="empty-state" data-i18n="emptyRoster">Waiting for Antigravity / Muse agents to connect via SSH-RPC...</div>
           </div>
@@ -101,6 +200,24 @@
               <button type="button" id="btn-swap" class="btn btn-secondary" data-i18n="swapBtn">Swap</button>
             </div>
           </div>
+        </section>
+
+        <section class="panel" aria-labelledby="context-heading">
+          <details id="context-details">
+            <summary id="context-heading" data-i18n="contextTitle">Contracts &amp; Context</summary>
+            <div class="panel-head">
+              <span class="meta-tag" data-i18n="contextSubtitle">Shared blackboard</span>
+              <button type="button" id="btn-refresh-context" class="btn btn-ghost" data-i18n="refreshBtn">Refresh</button>
+            </div>
+            <div id="context-list" class="context-list">
+              <div class="empty-state" data-i18n="emptyContext">No context entries yet.</div>
+            </div>
+            <form id="context-form" class="stack-sm">
+              <input id="context-key" type="text" data-i18n-placeholder="contextKeyPh" placeholder="Key (e.g. wave0.contracts)" required />
+              <textarea id="context-value" rows="3" data-i18n-placeholder="contextValuePh" placeholder="Value / contract / decision..." required></textarea>
+              <button type="submit" class="btn btn-primary" data-i18n="contextSaveBtn">Add / Update Entry</button>
+            </form>
+          </details>
         </section>
       </aside>
 
@@ -133,6 +250,13 @@
           <input id="chat-input" type="text" data-i18n-placeholder="chatPh" placeholder="Message team (e.g., @coordinator prioritize auth tests)..." required />
           <button type="submit" class="btn btn-primary" data-i18n="sendBtn">Send</button>
         </form>
+        <div class="panel-head bundles-head">
+          <h2 data-i18n="bundlesTitle">Bundles</h2>
+          <span id="bundles-count" class="meta-tag mono">0</span>
+        </div>
+        <div id="bundles-list" class="bundles-list">
+          <div class="empty-state" data-i18n="emptyBundles">No bundles submitted yet.</div>
+        </div>
       </section>
     </div>
   </main>

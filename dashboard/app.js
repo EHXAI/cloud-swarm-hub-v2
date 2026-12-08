@@ -10,6 +10,12 @@
   let reconnectTimer = null;
   let lastWsOnline = false;
   let lastWsKey = "wsOffline";
+  let rosterSearch = "";
+  let rosterRole = "all";
+  let rosterProvider = "all";
+  let rosterStatus = "all";
+  let compactGrid = false;
+  let contextEntries = [];
 
   const I18N = {
     en: {
@@ -66,6 +72,29 @@
       lockPrefix: "lock:",
       unrestricted: "unrestricted",
       authErr: "Authentication failed. Please check SWARM_API_TOKEN.",
+      addAgentBtn: "+ Add Agent",
+      addAgentTitle: "Add Agent",
+      addAgentSubtitle: "Generate a ready-to-paste join prompt. Default ID \"auto\" scales to unlimited agents with zero manual numbering.",
+      providerLabel: "Provider", roleLabel: "Role", tierLabel: "Tier",
+      maxSlotsLabel: "Max Slots", agentIdLabel: "Agent ID (auto = unlimited)",
+      generatePromptBtn: "Generate Prompt", joinPromptLabel: "Join Prompt",
+      copyBtn: "Copy Prompt", copiedMsg: "Copied!", closeBtn: "Close",
+      rosterSearchPh: "Search id, name, tags...",
+      filterAllRoles: "All roles", filterAllProviders: "All providers", filterAllStatuses: "All statuses",
+      compactBtn: "Compact Grid", drainBtn: "Drain", removeBtn: "Remove",
+      confirmRemove: "Remove agent", confirmCancelTask: "Cancel task",
+      statusDraining: "Draining", statusOfflineLabel: "Offline", statusOnlineLabel: "Online",
+      agoSuffix: "ago", doneShort: "done", failedShort: "failed", lastSeenLabel: "seen",
+      priorityLabel: "P", attemptsLabel: "attempts", reviewerLabel: "reviewer",
+      cancelBtn: "Cancel", bundlesTitle: "Bundles", emptyBundles: "No bundles submitted yet.",
+      bundleTitle: "Bundle", bundleFiles: "Files", testOutputLabel: "Test Output",
+      syntaxOk: "syntax OK", syntaxBad: "syntax errors", pushedLabel: "pushed", storedLabel: "stored on Hub",
+      contextTitle: "Contracts & Context", contextSubtitle: "Shared blackboard",
+      refreshBtn: "Refresh", emptyContext: "No context entries yet.",
+      contextKeyPh: "Key (e.g. wave0.contracts)", contextValuePh: "Value / contract / decision...",
+      contextSaveBtn: "Add / Update Entry", deleteBtn: "Delete",
+      updatedByLabel: "by", noMatchingAgents: "No agents match these filters.",
+      waveProgress: "done", inspectBtn: "Inspect",
     },
     fa: {
       authTitle: "اتصال به Cloud Swarm Hub",
@@ -121,6 +150,29 @@
       lockPrefix: "قفل فایل:",
       unrestricted: "آزاد",
       authErr: "احراز هویت ناموفق بود. لطفاً SWARM_API_TOKEN را بررسی کنید.",
+      addAgentBtn: "+ افزودن ایجنت",
+      addAgentTitle: "افزودن ایجنت",
+      addAgentSubtitle: "پرامپت آماده‌ی اتصال بسازید. شناسه‌ی پیش‌فرض «auto» بدون شماره‌گذاری دستی تا بی‌نهایت ایجنت مقیاس می‌گیرد.",
+      providerLabel: "ارائه‌دهنده", roleLabel: "نقش", tierLabel: "سطح",
+      maxSlotsLabel: "حداکثر اسلات", agentIdLabel: "شناسه ایجنت (auto = نامحدود)",
+      generatePromptBtn: "ساخت پرامپت", joinPromptLabel: "پرامپت اتصال",
+      copyBtn: "کپی پرامپت", copiedMsg: "کپی شد!", closeBtn: "بستن",
+      rosterSearchPh: "جستجو بر اساس شناسه، نام، برچسب...",
+      filterAllRoles: "همه نقش‌ها", filterAllProviders: "همه ارائه‌دهنده‌ها", filterAllStatuses: "همه وضعیت‌ها",
+      compactBtn: "نمای فشرده", drainBtn: "تخلیه (Drain)", removeBtn: "حذف",
+      confirmRemove: "حذف ایجنت", confirmCancelTask: "لغو تسک",
+      statusDraining: "در حال تخلیه", statusOfflineLabel: "آفلاین", statusOnlineLabel: "آنلاین",
+      agoSuffix: "پیش", doneShort: "انجام‌شده", failedShort: "ناموفق", lastSeenLabel: "آخرین مشاهده",
+      priorityLabel: "اولویت", attemptsLabel: "تلاش", reviewerLabel: "بازرس",
+      cancelBtn: "لغو", bundlesTitle: "بسته‌ها (Bundles)", emptyBundles: "هنوز بسته‌ای ثبت نشده.",
+      bundleTitle: "بسته", bundleFiles: "فایل‌ها", testOutputLabel: "خروجی تست",
+      syntaxOk: "سینتکس سالم", syntaxBad: "خطای سینتکس", pushedLabel: "پوش‌شده", storedLabel: "ذخیره‌شده در هاب",
+      contextTitle: "قراردادها و کانتکست", contextSubtitle: "تخته‌ی مشترک تیم",
+      refreshBtn: "بازخوانی", emptyContext: "هنوز ورودی کانتکستی ثبت نشده.",
+      contextKeyPh: "کلید (مثلاً wave0.contracts)", contextValuePh: "مقدار / قرارداد / تصمیم...",
+      contextSaveBtn: "افزودن / به‌روزرسانی", deleteBtn: "حذف",
+      updatedByLabel: "توسط", noMatchingAgents: "ایجنت مطابق این فیلترها نیست.",
+      waveProgress: "انجام‌شده", inspectBtn: "مشاهده",
     },
   };
 
@@ -215,7 +267,34 @@
     if (status === "sleeping") return t("statusSleeping");
     if (status === "working") return t("statusWorking");
     if (status === "quota_exhausted") return t("statusExhausted");
+    if (status === "draining") return t("statusDraining");
+    if (status === "offline") return t("statusOfflineLabel");
     return status;
+  }
+
+  function relativeAge(iso) {
+    if (!iso) return "—";
+    const then = Date.parse(iso);
+    if (Number.isNaN(then)) return iso;
+    const sec = Math.max(0, Math.round((Date.now() - then) / 1000));
+    if (sec < 60) return `${sec}s ${t("agoSuffix")}`;
+    if (sec < 3600) return `${Math.round(sec / 60)}m ${t("agoSuffix")}`;
+    if (sec < 86400) return `${Math.round(sec / 3600)}h ${t("agoSuffix")}`;
+    return `${Math.round(sec / 86400)}d ${t("agoSuffix")}`;
+  }
+
+  function nodeMatchesFilters(n) {
+    if (rosterRole !== "all" && n.role !== rosterRole) return false;
+    if (rosterProvider !== "all" && n.provider !== rosterProvider) return false;
+    if (rosterStatus === "online") {
+      if (["offline", "quota_exhausted"].includes(n.status)) return false;
+    } else if (rosterStatus !== "all" && n.status !== rosterStatus) return false;
+    if (rosterSearch) {
+      const hay = [n.id, n.name, n.role, n.provider, ...(n.tags || []), ...(n.capabilities || [])]
+        .join(" ").toLowerCase();
+      if (!hay.includes(rosterSearch.toLowerCase())) return false;
+    }
+    return true;
   }
 
   function renderState(state) {
@@ -243,15 +322,22 @@
     $("roster-count").textContent = `${nodes.length} ${t("nodesUnit")}`;
 
     const rosterEl = $("roster-list");
+    rosterEl.classList.toggle("compact-grid", compactGrid);
+    const visibleNodes = nodes.filter(nodeMatchesFilters);
+    $("roster-count").textContent = `${visibleNodes.length} / ${nodes.length} ${t("nodesUnit")}`;
     if (!nodes.length) {
       rosterEl.innerHTML = `<div class="empty-state">${escapeHtml(t("emptyRoster"))}</div>`;
+    } else if (!visibleNodes.length) {
+      rosterEl.innerHTML = `<div class="empty-state">${escapeHtml(t("noMatchingAgents"))}</div>`;
     } else {
-      rosterEl.innerHTML = nodes
+      rosterEl.innerHTML = visibleNodes
         .map((n) => {
           const pct = Math.min(100, Math.round((n.active_slots / Math.max(1, n.max_slots)) * 100));
           const roleOptions = ["coordinator", "coder", "verifier"]
             .map((r) => `<option value="${r}" ${n.role === r ? "selected" : ""}>${r}</option>`)
             .join("");
+          const badges = [...(n.capabilities || []), ...(n.tags || [])]
+            .map((b) => `<span class="tag tag-badge">${escapeHtml(b)}</span>`).join("");
           return `
             <div class="node-card">
               <div class="node-top">
@@ -265,10 +351,20 @@
                 <span class="tag">${escapeHtml(n.tier)}</span>
                 <span class="tag">${n.transport === "bundle" ? t("transportBundle") : t("transportGit")}</span>
                 <span class="tag tag-status-${escapeHtml(n.status)}">${escapeHtml(formatStatusLabel(n.status))}</span>
+                ${badges}
+              </div>
+              <div class="node-meta mono">
+                <span>${escapeHtml(t("lastSeenLabel"))} ${escapeHtml(relativeAge(n.last_seen))}</span>
+                <span>✓ ${n.tasks_completed || 0} ${escapeHtml(t("doneShort"))}</span>
+                <span>✗ ${n.tasks_failed || 0} ${escapeHtml(t("failedShort"))}</span>
               </div>
               <div class="node-footer">
                 <span class="mono">${escapeHtml(t("slots"))} ${n.active_slots}/${n.max_slots}</span>
                 <div class="slot-bar"><div class="slot-fill" style="width:${pct}%"></div></div>
+              </div>
+              <div class="node-actions">
+                <button type="button" class="btn btn-secondary btn-small drain-btn" data-node="${escapeHtml(n.id)}">${escapeHtml(t("drainBtn"))}</button>
+                <button type="button" class="btn btn-ghost btn-small remove-btn" data-node="${escapeHtml(n.id)}">${escapeHtml(t("removeBtn"))}</button>
               </div>
             </div>`;
         })
@@ -276,13 +372,22 @@
 
       rosterEl.querySelectorAll(".role-select").forEach((sel) => {
         sel.addEventListener("change", async (e) => {
-          const nodeA = e.target.dataset.node;
-          const newRole = e.target.value;
           try {
-            await api("POST", "/api/roles/swap", { node_a: nodeA, new_role: newRole });
-          } catch (err) {
-            console.error(err);
-          }
+            await api("POST", "/api/roles/swap", { node_a: e.target.dataset.node, new_role: e.target.value });
+          } catch (err) { console.error(err); }
+        });
+      });
+      rosterEl.querySelectorAll(".drain-btn").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          try { await api("POST", `/api/nodes/${encodeURIComponent(btn.dataset.node)}/drain`, {}); }
+          catch (err) { alert(err.message); }
+        });
+      });
+      rosterEl.querySelectorAll(".remove-btn").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          if (!confirm(`${t("confirmRemove")} ${btn.dataset.node}?`)) return;
+          try { await api("DELETE", `/api/nodes/${encodeURIComponent(btn.dataset.node)}`); }
+          catch (err) { alert(err.message); }
         });
       });
     }
@@ -307,11 +412,21 @@
     if (!filtered.length) {
       tasksEl.innerHTML = `<div class="empty-state">${escapeHtml(t("emptyTasks"))}</div>`;
     } else {
-      tasksEl.innerHTML = filtered
-        .map((task) => {
+      const waves = [...new Set(filtered.map((task) => task.wave))].sort((a, b) => a - b);
+      tasksEl.innerHTML = waves.map((wave) => {
+        const waveAll = tasks.filter((task) => task.wave === wave);
+        const waveDone = waveAll.filter((task) => task.status === "done").length;
+        const cards = filtered.filter((task) => task.wave === wave).map((task) => {
           const paths = (task.owned_paths || []).length ? task.owned_paths.join(", ") : t("unrestricted");
-          const branch = task.branch_name ? `<span class="tag mono">${escapeHtml(task.branch_name)}</span>` : "";
+          const bundle = bundles.find((b) => b.branch_name && b.branch_name === task.branch_name)
+            || bundles.find((b) => (b.task_ids || []).includes(task.id));
+          const branch = task.branch_name
+            ? `<button type="button" class="tag mono branch-btn" data-bundle="${escapeHtml(bundle ? bundle.id : "")}" data-branch="${escapeHtml(task.branch_name)}">${escapeHtml(task.branch_name)}</button>` : "";
           const owner = task.assigned_to ? `<span class="tag mono">@${escapeHtml(task.assigned_to)}</span>` : "";
+          const reviewer = task.reviewer_id ? `<span class="tag mono">${escapeHtml(t("reviewerLabel"))}: @${escapeHtml(task.reviewer_id)}</span>` : "";
+          const testBadge = task.test_command ? `<span class="tag mono" dir="ltr" title="${escapeHtml(task.test_command)}">test: ${escapeHtml(task.test_command)}</span>` : "";
+          const cancel = task.status !== "done"
+            ? `<button type="button" class="btn btn-ghost btn-small cancel-task-btn" data-task="${escapeHtml(task.id)}">${escapeHtml(t("cancelBtn"))}</button>` : "";
           return `
             <article class="task-card">
               <div class="task-head">
@@ -323,13 +438,52 @@
                 <span class="tag status-${escapeHtml(task.status)}">${escapeHtml(task.status)}</span>
                 <span class="tag diff-${escapeHtml(task.difficulty)}">${escapeHtml(task.difficulty)}</span>
                 <span class="tag">${escapeHtml(task.kind)}</span>
-                ${owner}
-                ${branch}
+                <span class="tag mono">${escapeHtml(t("priorityLabel"))}${task.priority ?? 50}</span>
+                <span class="tag mono">${escapeHtml(t("attemptsLabel"))} ${task.attempt_count || 0}/${task.max_retries ?? 3}</span>
+                ${owner}${reviewer}${branch}${testBadge}
               </div>
               <div class="path-list" dir="ltr" title="File Ownership Lock">${escapeHtml(t("lockPrefix"))} ${escapeHtml(paths)}</div>
+              <div class="node-actions">${cancel}</div>
             </article>`;
-        })
-        .join("");
+        }).join("");
+        return `<section class="wave-group">
+          <div class="wave-head">
+            <span class="wave-title">${escapeHtml(t("wavePrefix"))} ${wave}</span>
+            <span class="meta-tag mono">${waveDone}/${waveAll.length} ${escapeHtml(t("waveProgress"))}</span>
+          </div>
+          <div class="wave-cards">${cards}</div>
+        </section>`;
+      }).join("");
+
+      tasksEl.querySelectorAll(".cancel-task-btn").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          if (!confirm(`${t("confirmCancelTask")} ${btn.dataset.task}?`)) return;
+          try { await api("DELETE", `/api/tasks/${encodeURIComponent(btn.dataset.task)}`); }
+          catch (err) { alert(err.message); }
+        });
+      });
+      tasksEl.querySelectorAll(".branch-btn").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          if (btn.dataset.bundle) openBundle(btn.dataset.bundle);
+        });
+      });
+    }
+
+    const bundlesEl = $("bundles-list");
+    if (bundlesEl) {
+      $("bundles-count").textContent = String(bundles.length);
+      bundlesEl.innerHTML = bundles.length ? bundles.map((b) => `
+        <button type="button" class="bundle-item" data-bundle="${escapeHtml(b.id)}">
+          <span class="mono">${escapeHtml(b.id)}</span>
+          <span class="tag">${escapeHtml(b.agent_id)}</span>
+          <span class="tag">${b.syntax_ok ? escapeHtml(t("syntaxOk")) : escapeHtml(t("syntaxBad"))}</span>
+          <span class="tag">${b.pushed ? escapeHtml(t("pushedLabel")) : escapeHtml(t("storedLabel"))}</span>
+          <span class="muted">${escapeHtml(b.summary || "")}</span>
+        </button>`).join("")
+        : `<div class="empty-state">${escapeHtml(t("emptyBundles"))}</div>`;
+      bundlesEl.querySelectorAll(".bundle-item").forEach((el) => {
+        el.addEventListener("click", () => openBundle(el.dataset.bundle));
+      });
     }
 
     const feedEl = $("messages-feed");
@@ -401,6 +555,87 @@
     };
   }
 
+
+  async function openBundle(bundleId) {
+    if (!bundleId) return;
+    let detail = (currentState?.bundles || []).find((b) => b.id === bundleId) || { id: bundleId };
+    try {
+      detail = await api("GET", `/api/bundles/${encodeURIComponent(bundleId)}`);
+    } catch (err) {
+      console.warn("bundle detail fallback", err);
+    }
+    $("bundle-title").textContent = `${t("bundleTitle")} ${detail.id || bundleId}`;
+    $("bundle-meta").innerHTML = [
+      detail.agent_id ? `<span class="tag mono">@${escapeHtml(detail.agent_id)}</span>` : "",
+      `<span class="tag">${detail.syntax_ok ? escapeHtml(t("syntaxOk")) : escapeHtml(t("syntaxBad"))}</span>`,
+      `<span class="tag">${detail.pushed ? escapeHtml(t("pushedLabel")) : escapeHtml(t("storedLabel"))}</span>`,
+      detail.branch_name ? `<span class="tag mono">${escapeHtml(detail.branch_name)}</span>` : "",
+      detail.test_command ? `<span class="tag mono" dir="ltr">${escapeHtml(detail.test_command)}</span>` : "",
+    ].join("");
+    $("bundle-summary").textContent = detail.summary || "";
+    const files = detail.files || [];
+    $("bundle-files").innerHTML = files.length
+      ? files.map((f) => `<div class="bundle-file"><span class="mono" dir="ltr">${escapeHtml(f.action || "update")} ${escapeHtml(f.path)}</span><pre class="test-output" dir="ltr">${escapeHtml((f.content || "").slice(0, 4000))}</pre></div>`).join("")
+      : `<div class="empty-state">${escapeHtml(t("emptyBundles"))}</div>`;
+    $("bundle-test-output").textContent = detail.test_output || "";
+    $("bundle-modal").classList.remove("hidden");
+  }
+
+  function renderContext() {
+    const el = $("context-list");
+    if (!el) return;
+    el.innerHTML = contextEntries.length ? contextEntries.map((e) => `
+      <div class="context-item">
+        <div class="msg-head">
+          <span class="mono" dir="ltr">${escapeHtml(e.key)}</span>
+          <button type="button" class="btn btn-ghost btn-small context-delete-btn" data-key="${escapeHtml(e.key)}">${escapeHtml(t("deleteBtn"))}</button>
+        </div>
+        <div class="msg-body">${escapeHtml(e.value)}</div>
+        <div class="muted mono">${escapeHtml(t("updatedByLabel"))} ${escapeHtml(e.updated_by || "")} · ${escapeHtml(relativeAge(e.updated_at))}</div>
+      </div>`).join("")
+      : `<div class="empty-state">${escapeHtml(t("emptyContext"))}</div>`;
+    el.querySelectorAll(".context-delete-btn").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        try {
+          await api("DELETE", `/api/context/${encodeURIComponent(btn.dataset.key)}`);
+          await loadContext();
+        } catch (err) { alert(err.message); }
+      });
+    });
+  }
+
+  async function loadContext() {
+    if (!token) return;
+    try {
+      const data = await api("GET", "/api/context");
+      if (Array.isArray(data)) contextEntries = data;
+      else if (Array.isArray(data.entries)) contextEntries = data.entries;
+      else if (data.context && typeof data.context === "object") {
+        contextEntries = Object.entries(data.context).map(([key, value]) =>
+          typeof value === "object" && value !== null ? { key, ...value } : { key, value: String(value) });
+      } else contextEntries = [];
+    } catch (err) {
+      console.warn("context load fallback", err);
+      contextEntries = [];
+    }
+    renderContext();
+  }
+
+  function fallbackJoinPrompt({ provider, role, tier, max_slots, agent_id }) {
+    const host = location.hostname || "<VPS_IP>";
+    return [
+      `Join the Cloud Swarm Hub as a ${provider} agent using the swarm-teamwork skill, in a persistent autonomous loop.`,
+      ``,
+      `export SWARM_SSH_TARGET="swarm@${host}"`,
+      `export SWARM_SSH_PASSWORD="<SWARM_SSH_PASSWORD>"`,
+      `python3 skills/swarm-teamwork/scripts/swarm_client.py register --id ${agent_id} --provider ${provider} --tier ${tier} --role ${role} --max-slots ${max_slots}`,
+      `# Export the returned id as SWARM_AGENT_ID (id "auto" = unlimited zero-numbering scaling).`,
+      `# Then loop forever: swarm_wait.py --agent "$SWARM_AGENT_ID" --mode single --auto-ack`,
+      `# -> start claimed tasks automatically (ask only @coordinator on the board if blocked)`,
+      `# -> implement/test strictly inside owned_paths -> deliver + report to @coordinator -> wait again.`,
+    ].join("\n");
+  }
+
   // Event Listeners
   $("auth-form").addEventListener("submit", async (e) => {
     e.preventDefault();
@@ -409,6 +644,7 @@
     try {
       const state = await api("GET", "/api/state");
       renderState(state);
+      loadContext();
       hideAuthModal();
       connectWebSocket();
     } catch (_) {
@@ -476,6 +712,82 @@
       document.querySelectorAll(".filter-btn").forEach((b) => b.classList.toggle("active", b === btn));
       if (currentState) renderState(currentState);
     });
+  });
+
+
+  // Roster filters (scalable to 100+ nodes)
+  $("roster-search").addEventListener("input", (e) => {
+    rosterSearch = e.target.value.trim();
+    if (currentState) renderState(currentState);
+  });
+  $("roster-role-filter").addEventListener("change", (e) => {
+    rosterRole = e.target.value;
+    if (currentState) renderState(currentState);
+  });
+  $("roster-provider-filter").addEventListener("change", (e) => {
+    rosterProvider = e.target.value;
+    if (currentState) renderState(currentState);
+  });
+  $("roster-status-filter").addEventListener("change", (e) => {
+    rosterStatus = e.target.value;
+    if (currentState) renderState(currentState);
+  });
+  $("btn-compact").addEventListener("click", () => {
+    compactGrid = !compactGrid;
+    $("btn-compact").classList.toggle("active", compactGrid);
+    if (currentState) renderState(currentState);
+  });
+
+  // Add Agent generator
+  $("btn-add-agent").addEventListener("click", () => $("add-agent-modal").classList.remove("hidden"));
+  $("btn-close-add-agent").addEventListener("click", () => $("add-agent-modal").classList.add("hidden"));
+  $("btn-close-bundle").addEventListener("click", () => $("bundle-modal").classList.add("hidden"));
+  $("add-agent-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const payload = {
+      provider: $("aa-provider").value,
+      role: $("aa-role").value,
+      tier: $("aa-tier").value,
+      max_slots: Math.min(20, Math.max(1, parseInt($("aa-slots").value, 10) || 1)),
+      agent_id: $("aa-agent-id").value.trim() || "auto",
+    };
+    try {
+      const data = await api("POST", "/api/join-prompt", payload);
+      $("aa-prompt").value = data.prompt || data.cli_snippet || fallbackJoinPrompt(payload);
+      $("aa-status").textContent = "";
+    } catch (err) {
+      // Clean client-side fallback when the backend endpoint is not deployed yet.
+      console.warn("join-prompt fallback", err);
+      $("aa-prompt").value = fallbackJoinPrompt(payload);
+      $("aa-status").textContent = "";
+    }
+  });
+  $("btn-copy-prompt").addEventListener("click", async () => {
+    const text = $("aa-prompt").value;
+    if (!text) return;
+    try {
+      await navigator.clipboard.writeText(text);
+    } catch (_) {
+      $("aa-prompt").select();
+      document.execCommand("copy");
+    }
+    $("aa-status").textContent = t("copiedMsg");
+  });
+
+  // Shared blackboard
+  $("btn-refresh-context").addEventListener("click", loadContext);
+  $("context-details").addEventListener("toggle", (e) => { if (e.target.open) loadContext(); });
+  $("context-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const key = $("context-key").value.trim();
+    const value = $("context-value").value.trim();
+    if (!key || !value) return;
+    try {
+      await api("PUT", `/api/context/${encodeURIComponent(key)}`, { value, updated_by: "user" });
+      $("context-key").value = "";
+      $("context-value").value = "";
+      await loadContext();
+    } catch (err) { alert(err.message); }
   });
 
   // Boot
