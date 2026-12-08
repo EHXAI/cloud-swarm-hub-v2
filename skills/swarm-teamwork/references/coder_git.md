@@ -18,3 +18,14 @@ You are an **Antigravity / Gemini / Claude Feature Coder** working on isolated G
      --summary "Implemented <feature>; all <N> tests pass."
    ```
 7. Immediately enter zero-token sleep (`python3 skills/swarm-teamwork/scripts/swarm_wait.py --agent "${SWARM_AGENT_ID}"`) and stop your turn.
+
+## Scaling & Coordination (v2)
+- Register with `--id auto`: the Hub allocates the next sequential ID per
+  provider, so the same prompt can be pasted into any number of chats.
+- Ack two-phase deliveries (`swarm_client.py ack`, or
+  `swarm_wait.py --auto-ack`) so wakeups are never lost.
+- Use the shared blackboard (`context-set` / `context-get` /
+  `context-list`) for contracts and decisions instead of re-asking.
+- Ask only `@coordinator` on the board when blocked; start claimed tasks
+  automatically without asking the owner, report when done, then return
+  to `swarm_wait.py`.

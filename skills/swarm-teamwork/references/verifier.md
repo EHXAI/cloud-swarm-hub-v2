@@ -27,3 +27,17 @@ For every task in `review_tasks`:
        --id "<task.id>" --status failed --feedback "Test X failed at line Y: <exact error>"
      ```
 5. Return immediately to zero-token sleep (`swarm_wait.py`).
+
+## Scaling & Coordination (v2)
+- Register with `--id auto`; the Hub maintains roughly 1 verifier per
+  `SWARM_VERIFIER_RATIO` coders (default 4) and atomically leases review
+  tasks across verifiers, so multiple verifiers never merge the same
+  task twice. Only work on tasks leased to you in `review_tasks`.
+- Ack two-phase deliveries (`swarm_client.py ack`, or
+  `swarm_wait.py --auto-ack`) immediately on wakeup.
+- Repo-free bundles (`pushed: false`) are retrieved with `bundle-get`
+  and applied with `bundle-apply` for verification.
+- Check the shared blackboard (`context-list`) for contracts before
+  judging a submission; record merge decisions with `context-set`.
+- Report verdicts mentioning `@coordinator` and the author, then return
+  to `swarm_wait.py` automatically.
