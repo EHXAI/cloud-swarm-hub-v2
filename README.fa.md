@@ -193,3 +193,115 @@ python3 -m venv .venv
 .venv/bin/pip install -r requirements.txt
 PYTHONPATH=. .venv/bin/pytest -v
 ```
+
+---
+
+## Cloud Swarm Hub نسخه ۲٫۰ — مقیاس نامحدود، پایداری و همکاری
+
+نسخه ۲٫۰ فرض «تیم با اندازه ثابت» نسخه ۱ را حذف می‌کند. همان VPS ضعیف حالا
+می‌تواند **۱۰ تا ۵۰+ ایجنت** (و بیشتر) را بدون شماره‌گذاری دستی، بدون گم‌شدن
+بیدارباش و حتی بدون ریپازیتوری روی VPS هماهنگ کند.
+
+### مقیاس نامحدود ایجنت‌ها
+
+- **ثبت با `--id auto`:** با `--id auto` (که حالا پیش‌فرض است) هاب به‌صورت
+  اتمیک شناسه ترتیبی بعدی هر پروایدر را می‌دهد (`muse-3`، `ag-4` و …) — بدون
+  تکرار و بدون برخورد، حتی هنگام ثبت هم‌زمان. با `--capabilities a,b` و
+  `--tags x,y` هم می‌شود هر نود را برچسب زد.
+- **دکمه «+ افزودن ایجنت»:** داشبورد دوزبانه با یک کلیک پرامپت آماده اتصال
+  (پروایدر / نقش / سطح / اسلات / شناسه `auto`) با دکمه کپی می‌سازد — افزودن
+  ایجنت دوم یا پنجاه‌ودوم دقیقاً یک کلیک است. فهرست ایجنت‌ها جستجو، فیلتر
+  نقش/پروایدر/وضعیت، نمای فشرده و دکمه‌های Drain و حذف دارد و تسک‌ها بر اساس
+  Wave با نوار پیشرفت گروه‌بندی شده‌اند.
+- **وریفایر متناسب با مقیاس:** تعداد وریفایرها با کودرها رشد می‌کند
+  (`SWARM_VERIFIER_RATIO=4` یعنی یک اسلات وریفایر به ازای هر ۴ کودر) و قفل
+  اجاره بازبینی نمی‌گذارد دو وریفایر یک تسک را دوبار بازبینی کنند.
+- **OpenSSH پرتراکم:** نصاب `MaxStartups 60:30:200`، `MaxSessions 100` و
+  keepalive را قبل از بلوک `Match User swarm` تنظیم می‌کند تا ده‌ها نشست
+  هم‌زمان SSH-RPC قفل‌شده به سقف اتصال نخورند.
+- **لانگ‌پول پایدار ۲۴۰ ثانیه‌ای:** `swarm_wait.py --window-seconds 240` یک
+  نشست SSH را تا ۴ دقیقه باز نگه می‌دارد، به‌جای اتصال مجدد هر ۲۵ ثانیه
+  (حدود ۱۰ برابر هندشیک کمتر در ۵۰+ ایجنت)، با backoff نمایی jitterدار،
+  گزینه `--max-wait` برای انتظار محدود و **کانال بیدارباش هدفمند** تا فقط
+  ایجنت منشن/اساین‌شده بیدار شود.
+
+### ارتقای پایداری
+
+- **تأیید دو مرحله‌ای `delivery_id`:** هر بیدارباش یک `delivery_id` دارد و
+  ایجنت آن را تأیید می‌کند (`ack --agent <id> --delivery <id>` یا
+  `swarm_wait.py --auto-ack`). اگر تا `SWARM_ACK_TIMEOUT_SECONDS` تأییدی
+  نیاید، هاب تحویل را برمی‌گرداند و دوباره می‌فرستد — بیدارباش گم‌شده دیگر
+  تسک را معطل نمی‌کند.
+- **جاروی نودهای مرده و فیل‌اور خودکار:** نودهایی که بیش از
+  `SWARM_OFFLINE_SECONDS` (کودرهای bundle: `SWARM_BUNDLE_OFFLINE_SECONDS`)
+  ساکت بمانند آفلاین می‌شوند و اجاره تسک/بازبینی‌شان آزاد و واگذار می‌شود؛
+  کوردینیتور مرده هم خودکار جایگزین می‌شود. `drain` کار جدید را با آرامش
+  متوقف و `deregister` نود را کامل حذف می‌کند.
+- **حلقه خودکار و پایدار Muse:** کودرهای Muse در پس‌زمینه `swarm_wait`
+  را اجرا می‌کنند، تسک اساین‌شده را خودکار شروع می‌کنند، سؤال‌ها را فقط از
+  `@coordinator` روی برد می‌پرسند، اتمام کار را گزارش می‌دهند و به انتظار
+  برمی‌گردند — بدون پرامپت انسانی بین تسک‌ها.
+
+### ارتقای همکاری
+
+- **تخته‌سیاه مشترک (Blackboard):** دستورهای `context-set` / `context-get` /
+  `context-list` / `context-delete` قراردادهای Wave 0 و تصمیم‌های مشترک را
+  در هاب نگه می‌دارند؛ هر `pull` آن‌ها را در `.muse_context.json` برای
+  کودرهای Muse می‌گذارد و داشبورد هم زنده نشان/ویرایششان می‌کند.
+- **تحویل bundle بدون ریپو:** دستورهای `bundle-get --id <id>` و
+  `bundle-apply --id <id> [--dir .]` (نوشتن با path traversal یا داخل `.git`
+  قبل از هر نوشتنی رد می‌شود) به کوردینیتور اجازه می‌دهند هر bundle ثبت‌شده
+  را حتی وقتی VPS **ریپویی ندارد** (`pushed: false`) بگیرد و اعمال کند.
+  `pull` در Muse هم به `git clone --depth 1` از ریپوی هدف با هش پایه محلی
+  برمی‌گردد تا Muse سرتاسر بدون ریپو کار کند.
+- **دسته تسک امن‌تر:** ارجاع نمادین `depends_on` داخل یک دسته، تشخیص چرخه و
+  اعتبارسنجی هم‌پوشانی `owned_paths`، Wave خراب را قبل از ساخته‌شدن رد می‌کند.
+- **GitSync کش‌شده و محدوده‌دار:** اسنپ‌شات‌ها کش LRU دارند و با
+  `include_paths` محدود می‌شوند؛ پیش‌بررسی تعارض با `merge-tree`،
+  `repo_info` و پاک‌سازی شاخه‌های mergeشده `swarm/*` ریپوی VPS را سریع و
+  مرتب نگه می‌دارد. سقف حجم اسنپ‌شات با `SWARM_MAX_SNAPSHOT_BYTES` است.
+- **برابری Gate و MCP:** هر عملیات v2 روی هر سه سطح هست — REST
+  (`/api/deliveries/ack`، `/api/nodes/{id}/drain`، `/api/bundles/{id}`،
+  `/api/context`، `/api/tasks/{id}`، `/api/metrics` و …)، گیت قفل‌شده SSH
+  (`ack`، `drain`، `bundle-get`، `context-*`، `task-cancel`، `metrics`) و
+  ابزارهای MCP نسخه ۲٫۰٫۰ (`ack_delivery`، `drain_node`، `get_bundle`،
+  `set_context`، `cancel_task`، `get_metrics` و …). گیت همچنان allowlist
+  سخت‌گیرانه است: شل دلخواه با خروج `126 forbidden` رد می‌شود.
+
+### شروع سریع: مقیاس تا ۱۰–۵۰+ ایجنت
+
+```bash
+# ۱) ثبت ایجنت با شناسه خودکار — در هر تعداد پنل که خواستید تکرار کنید
+python3 skills/swarm-teamwork/scripts/swarm_client.py register \
+  --id auto --provider muse --tier fast --role coder --max-slots 1 \
+  --capabilities python,tests --tags wave2
+# -> {"id": "muse-3", ...}   (پنل بعدی muse-4 می‌گیرد و ...)
+
+# ۲) یا در داشبورد «+ افزودن ایجنت» را بزنید و پرامپت ساخته‌شده را پیست کنید.
+
+# ۳) هر ایجنت با لانگ‌پول پایدار و تأیید خودکار منتظر می‌ماند:
+python3 skills/swarm-teamwork/scripts/swarm_wait.py \
+  --agent muse-3 --mode single --window-seconds 240 --auto-ack
+
+# ۴) وضعیت سوارم را ببینید:
+python3 skills/swarm-teamwork/scripts/swarm_client.py metrics
+python3 skills/swarm-teamwork/scripts/swarm_client.py context-list
+```
+
+### ارتقای VPS موجود به نسخه ۲٫۰
+
+نصاب idempotent و امن نسبت به داده است (دیتابیس، توکن و اسلاگ داشبورد موجود
+حفظ می‌شوند):
+
+```bash
+cd /opt/swarm   # یا چک‌اوت موجودتان
+git pull
+# اختیاری: وصل کردن ریپوی هدف (کلید دیپلوی + کلون + پوش خودکار) با یک فلگ:
+bash deploy/install_vps.sh --repo-url git@github.com:<OWNER>/<TARGET_REPO>.git
+sudo systemctl restart swarm-hub
+```
+
+تنظیمات جدید v2 در `/opt/swarm/.env` هستند (`.env.example` را ببینید):
+`SWARM_OFFLINE_SECONDS`، `SWARM_BUNDLE_OFFLINE_SECONDS`،
+`SWARM_ACK_TIMEOUT_SECONDS`، `SWARM_VERIFIER_RATIO`،
+`SWARM_MAX_SNAPSHOT_BYTES`.

@@ -1,31 +1,57 @@
-# Cloud Swarm Hub — Final Build & Deployment Handoff
+# Cloud Swarm Hub — v2.0 Release Handoff
 
-## Status: ALL MILESTONES COMPLETED (M1 – M6)
+## Status: v2.0 COMPLETED (Waves 0–2 merged to `cloud-swarm-hub-v2` main)
 
-### Built Components
-- **VPS Hub Core (`hub/`)**:
-  - `hub/config.py`, `hub/models.py`: Typed configuration & Pydantic v2 schemas.
-  - `hub/db.py`: SQLite WAL persistence, atomic `BEGIN IMMEDIATE` transactions, Auto-Roster (`coordinator`/`coder`/`verifier`), `owned_paths` file locks, task lease expiry reclamation, and `@mention` board cursors.
-  - `hub/router.py`: Smart coding policies (`save_ag`, `balanced`, `all_hands`), sharded batching across multiple Muse coders, and automatic Coordinator failover on `quota_exhausted`.
-  - `hub/git_sync.py`: Isolated `git worktree` bundle processor with path traversal protection, `owned_paths` compliance checks, fast syntax checks, and full codebase snapshot export for Muse.
-  - `hub/mcp_server.py`: Remote JSON-RPC 2.0 MCP endpoint (`/mcp`) for Claude, Cursor, and ChatGPT.
-  - `hub/main.py`: FastAPI REST API, instant-wake `/api/wait/{agent_id}` long-poll, WebSocket `/ws` live feed, and Dashboard serving.
-  - `hub/gate.py`: Locked OpenSSH `ForcedCommand` RPC gatekeeper (`swarm-gate`) with strict command allowlisting and zero arbitrary shell access.
-- **Multi-Platform Skill Package (`skills/swarm-teamwork/`)**:
-  - `SKILL.md`: Progressive-disclosure entry point compatible with Antigravity, Gemini, Muse, and Claude.
-  - `scripts/swarm_client.py`: Stdlib SSH-RPC & HTTP client.
-  - `scripts/swarm_wait.py`: Zero-token reactive wakeup daemon with silent SSH auto-reconnect.
-  - `scripts/muse_workspace.py`: Full-feature Muse coding engine (`pull` full snapshot + tasks in 1 read → local coding & testing → 1-shot `push`).
-  - `references/{coordinator,coder_git,coder_bundle,verifier}.md`: Role-specific playbooks.
-  - `scripts/install_skills.py`: Installs skill across `.agents/skills/`, `.gemini/skills/`, `.muse/skills/`, `.claude/skills/` and generates `muse_web_custom_skill.md`.
-- **Live Dark-Mode Dashboard (`dashboard/`)**:
-  - `dashboard/index.html`, `dashboard/styles.css`, `dashboard/app.js`: Live WebSocket UI with 1-click Coding Split switcher, New Goal launcher, Roster & 1-click Swap Role, Wave/Task board with file lock visibility, and live `@mention` board chat.
-- **VPS Deployment (`deploy/`)**:
-  - `deploy/install_vps.sh`, `deploy/swarm-hub.service`, `deploy/Dockerfile`, `deploy/docker-compose.yml`.
+v2.0 turns the fixed-size v1 team into an **unlimited-scale swarm**: the same
+low-spec VPS coordinates 10–50+ agents with zero renumbering, no lost
+wakeups, and repo-free bundle delivery. All v1 behaviour and CLI flags are
+preserved; the locked SSH gate remains a strict allowlist (`126 forbidden`
+for arbitrary shell).
 
-### Verification Results
-- **Local Automated Suite**: `13/13` tests passed (`pytest -v`), including 5-agent E2E Teamwork/Swarm simulation.
-- **Live Debian 13 VPS Verification**:
-  - Deployed to `/opt/swarm` under hardened `systemd` unit `swarm-hub.service` (`127.0.0.1:8000`).
-  - Locked SSH-RPC verified: arbitrary `ls /etc` rejected (`rc=126`, `forbidden`), while `ping`, Auto-Roster (`ag-1`, `ag-2`, `muse-1`), live `swarm_wait.py` wakeup, and `muse_workspace.py pull/push` all passed live.
-  - Smoke-test DB reset cleanly so the VPS is ready for production goals.
+### What v2.0 added, by wave
+- **Wave 0 — Contracts:** v2 schemas (`delivery_id` ack, context/blackboard,
+  bundle detail, metrics, capabilities/tags), `docs/ARCHITECTURE_V2.md`,
+  scale config (`SWARM_OFFLINE_SECONDS`, `SWARM_ACK_TIMEOUT_SECONDS`,
+  `SWARM_VERIFIER_RATIO`, `SWARM_MAX_SNAPSHOT_BYTES`, …).
+- **Wave 1A — Persistence:** `--id auto` zero-numbering allocation, two-phase
+  delivery ack + rollback/redelivery, stale-node offline sweep & failover,
+  ratio-based multi-verifier review locking, active workspace pull.
+- **Wave 1B — GitSync:** LRU-cached + `include_paths`-scoped snapshots,
+  `merge-tree` conflict pre-check, `repo_info`, merged-branch cleanup.
+- **Wave 1C — Clients:** `swarm_client.py` v2 subcommands
+  (ack/deregister/drain/bundle-get/bundle-apply/context-*/task-cancel/metrics),
+  `swarm_wait.py` persistent 240s SSH long-poll + `--max-wait` + jitter +
+  `--auto-ack`, `muse_workspace.py` clone-fallback + `.muse_context.json` +
+  best-effort ack.
+- **Wave 1D — Deploy & docs:** OpenSSH `MaxStartups`/`MaxSessions` tuning
+  before `Match User`, `install_vps.sh --repo-url`, `--id auto` scaling docs,
+  persistent autonomous Muse loop baked into prompts/skill/references.
+- **Wave 1E — Dashboard:** scalable bilingual (EN/FA, RTL) UI, 1-click
+  "+ Add Agent" spawner, roster search/filters/compact view, Drain/Remove,
+  wave-grouped task board, bundle inspector, Contracts & Context blackboard.
+- **Wave 2A — Hub core:** targeted LiveBroker wake channels, async lifespan
+  reaper, non-blocking git sync, all 11 v2 REST endpoints.
+- **Wave 2B — Gate & MCP parity:** locked gate v2 commands wired to REST,
+  `register --id auto --capabilities --tags`, MCP server `2.0.0` with
+  ack/deregister/drain/bundle/context/cancel/metrics tools.
+- **Wave 2E — Docs:** bilingual v2.0 README (EN/FA parity), `.env.example`
+  v2 tunables, this handoff + `PROGRESS.json`.
+
+### Operating the v2 swarm
+- Add agents: dashboard **+ Add Agent**, or
+  `swarm_client.py register --id auto --provider muse --role coder`.
+- Agents wait with `swarm_wait.py --window-seconds 240 --auto-ack`
+  (zero tokens idle, targeted wakeups only).
+- Muse coders run the autonomous loop: wait → auto-start assigned task →
+  questions only to `@coordinator` → bundle + report → wait again.
+- Repo-free delivery works end to end (`bundle-get`/`bundle-apply`, Muse
+  clone-fallback) when the VPS has no repo configured (`pushed: false`);
+  `install_vps.sh --repo-url <git-url>` wires deploy key + clone + auto-push.
+- Upgrade is data-safe/idempotent: `git pull && bash deploy/install_vps.sh
+  --repo-url ... && sudo systemctl restart swarm-hub`.
+
+### Verification
+- Full suite: `PYTHONPATH=. .venv/bin/pytest -v` — 15/15 passing on v2 main.
+- Locked gate shell-injection tests, swarm_wait SSH-drop recovery
+  (`slept == [2.0, 4.0]` deterministic backoff), Muse pull→code→push cycle,
+  dashboard/MCP/skill-installer tests all green.

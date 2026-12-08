@@ -1,6 +1,7 @@
 {
   "project": "Cloud Swarm Hub",
-  "architecture": "Locked SSH-RPC + Full-Feature Muse Coding + Multi-Platform SKILL.md (Gemini/Antigravity/Muse/Claude)",
+  "version": "2.0.0",
+  "architecture": "Locked SSH-RPC + unlimited --id auto scaling + two-phase delivery ack + shared blackboard + repo-free bundles + Full-Feature Muse Coding + Multi-Platform SKILL.md (Gemini/Antigravity/Muse/Claude)",
   "milestones": {
     "M1": {
       "title": "Project Skeleton, Config & Shared Data Models",
@@ -27,8 +28,46 @@
       "status": "completed"
     }
   },
+  "v2_waves": {
+    "wave0": {
+      "title": "v2 contracts, scale config & shared schemas",
+      "status": "completed"
+    },
+    "wave1a": {
+      "title": "Persistence: --id auto, delivery ack, stale-node failover, multi-verifier locking, active workspace pull",
+      "status": "completed"
+    },
+    "wave1b": {
+      "title": "Cached/scoped GitSync snapshots, merge-tree conflict pre-check, repo_info, branch cleanup",
+      "status": "completed"
+    },
+    "wave1c": {
+      "title": "Scalable client CLI, persistent 240s SSH long-poll, clone-fallback Muse workspace",
+      "status": "completed"
+    },
+    "wave1d": {
+      "title": "OpenSSH high-concurrency hardening, --repo-url installer, --id auto & autonomous Muse loop docs",
+      "status": "completed"
+    },
+    "wave1e": {
+      "title": "Scalable bilingual v2 Dashboard + 1-click Add-Agent spawner, roster filters, wave groups, bundle inspector, blackboard",
+      "status": "completed"
+    },
+    "wave2a": {
+      "title": "Targeted LiveBroker, async lifespan reaper, non-blocking git sync, all 11 v2 REST endpoints",
+      "status": "completed"
+    },
+    "wave2b": {
+      "title": "Locked SSH-RPC gate v2 commands & MCP 2.0.0 tool parity",
+      "status": "completed"
+    },
+    "wave2e": {
+      "title": "Bilingual v2.0 documentation (README EN/FA), .env.example, HANDOFF & PROGRESS",
+      "status": "completed"
+    }
+  },
   "verification": {
-    "unit_and_e2e_tests": "13/13 passed (pytest -v)",
-    "live_vps_verified": "Debian 13 Linux VPS (systemd swarm-hub active, Locked SSH-RPC rc=126 verified, stealth 404 secret URL verified, live AG + Muse workflow verified)"
+    "unit_and_e2e_tests": "15/15 passed (PYTHONPATH=. .venv/bin/pytest -v) on cloud-swarm-hub-v2 main",
+    "live_vps_verified": "Debian 13 Linux VPS (systemd swarm-hub active, Locked SSH-RPC rc=126 verified, stealth 404 secret URL verified, live AG + Muse autonomous loop verified: Waves 1B/1D/1E/2B delivered by muse-2 via bundle+patch and merged by coordinator)"
   }
 }

@@ -160,3 +160,117 @@ python3 -m venv .venv
 .venv/bin/pip install -r requirements.txt
 PYTHONPATH=. .venv/bin/pytest -v
 ```
+
+---
+
+## Cloud Swarm Hub v2.0 — Unlimited Scaling, Reliability & Collaboration
+
+Version 2.0 removes the fixed-size team assumptions of v1. The same low-spec
+VPS can now coordinate **10–50+ agents** (and beyond) with no renumbering,
+no lost wakeups, and no repository configured on the VPS if you don't want one.
+
+### Unlimited agent scaling
+
+- **`--id auto` zero-numbering:** register with `--id auto` (now the default)
+  and the Hub allocates the next sequential ID per provider (`muse-3`,
+  `ag-4`, …) atomically — never reuse, never collide, even under concurrent
+  registration. Optional `--capabilities a,b` / `--tags x,y` label each node.
+- **1-click "+ Add Agent" spawner:** the bilingual dashboard generates a
+  ready-to-paste join prompt (provider / role / tier / max-slots / `auto` ID)
+  with a copy button — adding the 2nd or the 52nd agent is the same one click.
+  The roster has search, role/provider/status filters, compact view, and
+  per-node Drain / Remove; tasks are grouped by Wave with progress bars.
+- **Ratio-based multi-verifier scaling:** verifiers scale with coders
+  (`SWARM_VERIFIER_RATIO=4` ⇒ one verifier slot per 4 coders), and review
+  leases are locked so two verifiers never review the same task twice.
+- **OpenSSH high concurrency:** the installer tunes `MaxStartups 60:30:200`,
+  `MaxSessions 100`, and keepalives *before* the `Match User swarm` block, so
+  dozens of simultaneous locked SSH-RPC sessions don't hit connection limits.
+- **Persistent 240s SSH long-poll:** `swarm_wait.py --window-seconds 240`
+  keeps one SSH session open up to 4 minutes instead of reconnecting every
+  25s (~10x fewer SSH auth handshakes at 50+ agents), with jittered
+  exponential backoff on drops, `--max-wait` for bounded waits, and
+  **targeted wake channels** so only the mentioned/assigned agent wakes.
+
+### Reliability upgrades
+
+- **Two-phase `delivery_id` ack:** every wakeup carries a `delivery_id`;
+  the agent acks it (`ack --agent <id> --delivery <id>`, or
+  `swarm_wait.py --auto-ack`). If no ack arrives within
+  `SWARM_ACK_TIMEOUT_SECONDS`, the Hub rolls the delivery back and
+  redelivers — a lost wakeup can no longer strand a task.
+- **Stale-node sweep & auto-failover:** nodes silent past
+  `SWARM_OFFLINE_SECONDS` (bundle coders: `SWARM_BUNDLE_OFFLINE_SECONDS`)
+  are marked offline, their task/review leases released and reassigned;
+  a dead coordinator is replaced automatically. `drain` stops new work
+  gracefully, `deregister` removes a node entirely.
+- **Persistent autonomous Muse loop:** Muse coders run
+  `swarm_wait` in the background, start assigned tasks automatically,
+  ask questions only to `@coordinator` on the board, report completion,
+  and return to waiting — no human prompting between tasks.
+
+### Collaboration upgrades
+
+- **Shared Blackboard:** `context-set` / `context-get` / `context-list` /
+  `context-delete` store Wave 0 contracts and shared decisions in the Hub;
+  every `pull` drops them into `.muse_context.json` for Muse coders, and
+  the dashboard shows/edits them live.
+- **Repo-free bundle delivery:** `bundle-get --id <id>` and
+  `bundle-apply --id <id> [--dir .]` (path-traversal and `.git` writes are
+  rejected before anything is written) let the coordinator fetch and apply
+  any submitted bundle even when the VPS has **no repo configured**
+  (`pushed: false`). Muse `pull` also falls back to a shallow
+  `git clone --depth 1` of the goal repo with locally computed baseline
+  hashes, so Muse works repo-free end to end.
+- **Safer task batches:** intra-batch symbolic `depends_on` references with
+  cycle detection and `owned_paths` overlap validation reject broken waves
+  before they are created.
+- **Cached/scoped GitSync:** snapshots are LRU-cached and can be scoped with
+  `include_paths`; `merge-tree` conflict pre-checks, `repo_info`, and merged
+  `swarm/*` branch cleanup keep the VPS repo fast and tidy. Snapshot size is
+  capped by `SWARM_MAX_SNAPSHOT_BYTES`.
+- **Gate & MCP parity:** every v2 operation exists on all three surfaces —
+  REST (`/api/deliveries/ack`, `/api/nodes/{id}/drain`, `/api/bundles/{id}`,
+  `/api/context`, `/api/tasks/{id}`, `/api/metrics`, …), the locked SSH gate
+  (`ack`, `drain`, `bundle-get`, `context-*`, `task-cancel`, `metrics`), and
+  MCP v2.0.0 tools (`ack_delivery`, `drain_node`, `get_bundle`,
+  `set_context`, `cancel_task`, `get_metrics`, …). The gate stays a strict
+  allowlist: arbitrary shell still exits `126 forbidden`.
+
+### Quickstart: scale to 10–50+ agents
+
+```bash
+# 1) Register agents with auto IDs — repeat in as many panels as you like
+python3 skills/swarm-teamwork/scripts/swarm_client.py register \
+  --id auto --provider muse --tier fast --role coder --max-slots 1 \
+  --capabilities python,tests --tags wave2
+# -> {"id": "muse-3", ...}   (next panel gets muse-4, ...)
+
+# 2) Or click "+ Add Agent" in the dashboard and paste the generated prompt.
+
+# 3) Each agent waits with the persistent long-poll + auto-ack:
+python3 skills/swarm-teamwork/scripts/swarm_wait.py \
+  --agent muse-3 --mode single --window-seconds 240 --auto-ack
+
+# 4) Watch the swarm:
+python3 skills/swarm-teamwork/scripts/swarm_client.py metrics
+python3 skills/swarm-teamwork/scripts/swarm_client.py context-list
+```
+
+### Upgrading an existing VPS to v2.0
+
+The installer is idempotent and data-safe (existing DB, token, and dashboard
+slug are preserved):
+
+```bash
+cd /opt/swarm   # or your existing checkout
+git pull
+# Optionally wire the target repo (deploy key + clone + auto-push) in one flag:
+bash deploy/install_vps.sh --repo-url git@github.com:<OWNER>/<TARGET_REPO>.git
+sudo systemctl restart swarm-hub
+```
+
+New v2 tunables live in `/opt/swarm/.env` (see `.env.example`):
+`SWARM_OFFLINE_SECONDS`, `SWARM_BUNDLE_OFFLINE_SECONDS`,
+`SWARM_ACK_TIMEOUT_SECONDS`, `SWARM_VERIFIER_RATIO`,
+`SWARM_MAX_SNAPSHOT_BYTES`.
