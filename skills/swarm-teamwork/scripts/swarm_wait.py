@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import random
 import shlex
 import subprocess
 import sys
@@ -32,7 +33,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-from swarm_client import _write_askpass, build_ssh_command_and_env  # noqa: E402
+from swarm_client import SwarmClient, _write_askpass, build_ssh_command_and_env  # noqa: E402
 
 
 def _poll_once_ssh(
@@ -44,6 +45,7 @@ def _poll_once_ssh(
     mode: str,
     include_workspace: bool,
     poll_timeout: int,
+    window_seconds: int = 240,
 ) -> dict[str, Any]:
     gate_args = [
         "wait",
@@ -54,7 +56,7 @@ def _poll_once_ssh(
         "--poll-timeout",
         str(poll_timeout),
         "--max-seconds",
-        str(poll_timeout),
+        str(window_seconds),
     ]
     if include_workspace:
         gate_args.append("--include-workspace")
@@ -75,7 +77,7 @@ def _poll_once_ssh(
             env=env,
             capture_output=True,
             text=True,
-            timeout=poll_timeout + 25,
+            timeout=window_seconds + poll_timeout + 25,
             start_new_session=bool(password and not key),
         )
     if proc.returncode != 0:
@@ -111,6 +113,24 @@ def _poll_once_http(
         return json.loads(resp.read().decode("utf-8"))
 
 
+def _send_ack(agent_id, delivery_id, ssh_target=None, ssh_key=None, ssh_password=None,
+              ssh_port=22, hub_url=None, token=None) -> None:
+    """Best-effort two-phase delivery ack (never blocks the wakeup)."""
+    try:
+        client = SwarmClient(
+            ssh_target=ssh_target, ssh_key=ssh_key, ssh_password=ssh_password,
+            ssh_port=ssh_port, hub_url=hub_url, token=token,
+        )
+        client.invoke(
+            ["ack", "--agent", agent_id, "--delivery", delivery_id],
+            "POST", "/api/deliveries/ack",
+            {"agent_id": agent_id, "delivery_id": delivery_id},
+            timeout=30.0,
+        )
+    except Exception:
+        pass  # v1 hubs without ack support: delivery simply expires/redelivers
+
+
 def wait_until_actionable(
     agent_id: str,
     ssh_target: str | None = None,
@@ -125,12 +145,31 @@ def wait_until_actionable(
     max_retries_after_error: int = 0,
     sleep_fn=time.sleep,
     poll_fn=None,
+    window_seconds: int = 240,
+    max_wait: float = 0,
+    jitter: bool = False,
+    auto_ack: bool = False,
+    ack_fn=None,
+    clock_fn=time.monotonic,
 ) -> dict[str, Any]:
-    """Loop silently until the Hub returns actionable work or quota_exhausted."""
+    """Loop silently until the Hub returns actionable work or quota_exhausted.
+
+    ``window_seconds`` is the persistent SSH long-poll window passed to the
+    remote ``wait`` gate as ``--max-seconds`` (default 240, so 50+ agents do
+    ~10x fewer SSH handshakes than 25s reconnects). ``max_wait`` > 0 bounds
+    the total wait and returns ``max_wait_reached``. ``jitter`` defaults to
+    False so deterministic backoff tests stay exact; ``main()`` enables it.
+    """
     backoff = 2.0
     consecutive_errors = 0
+    started = clock_fn()
+
+    def _max_wait_reached() -> bool:
+        return max_wait > 0 and (clock_fn() - started) >= max_wait
 
     while True:
+        if _max_wait_reached():
+            return {"actionable": False, "reason": "max_wait_reached"}
         try:
             if poll_fn is not None:
                 payload = poll_fn()
@@ -161,12 +200,26 @@ def wait_until_actionable(
             backoff = 2.0
 
             if payload.get("actionable") or payload.get("reason") == "quota_exhausted":
+                if auto_ack and payload.get("delivery_id"):
+                    if ack_fn is not None:
+                        ack_fn(payload)
+                    else:
+                        _send_ack(
+                            agent_id, payload["delivery_id"],
+                            ssh_target=ssh_target, ssh_key=ssh_key,
+                            ssh_password=ssh_password, ssh_port=ssh_port,
+                            hub_url=hub_url, token=token,
+                        )
                 return payload
+            if _max_wait_reached():
+                return {"actionable": False, "reason": "max_wait_reached"}
         except (ConnectionError, TimeoutError, urllib.error.URLError, subprocess.TimeoutExpired, json.JSONDecodeError, OSError):
             consecutive_errors += 1
             if max_retries_after_error > 0 and consecutive_errors >= max_retries_after_error:
                 raise
-            sleep_fn(backoff)
+            if _max_wait_reached():
+                return {"actionable": False, "reason": "max_wait_reached"}
+            sleep_fn(backoff * random.uniform(0.8, 1.2) if jitter else backoff)
             backoff = min(backoff * 2.0, 30.0)
 
 
@@ -182,6 +235,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--mode", default="auto", choices=["auto", "single", "batch"])
     parser.add_argument("--include-workspace", action="store_true")
     parser.add_argument("--poll-timeout", type=int, default=25)
+    parser.add_argument("--window-seconds", type=int, default=240,
+                        help="Persistent SSH long-poll window passed as --max-seconds to the wait gate")
+    parser.add_argument("--max-wait", type=float, default=0,
+                        help="0 = wait forever; otherwise exit 2 with max_wait_reached JSON")
+    parser.add_argument("--jitter", action=argparse.BooleanOptionalAction, default=True,
+                        help="Jittered exponential backoff on reconnect (default on)")
+    parser.add_argument("--auto-ack", action="store_true",
+                        help="Ack delivery_id automatically before printing the payload")
     args = parser.parse_args(argv)
 
     if not args.agent:
@@ -198,9 +259,13 @@ def main(argv: list[str] | None = None) -> int:
         mode=args.mode,
         include_workspace=args.include_workspace,
         poll_timeout=args.poll_timeout,
+        window_seconds=args.window_seconds,
+        max_wait=args.max_wait,
+        jitter=args.jitter,
+        auto_ack=args.auto_ack,
     )
     print(json.dumps(payload, ensure_ascii=False, indent=2))
-    return 0
+    return 2 if payload.get("reason") == "max_wait_reached" else 0
 
 
 if __name__ == "__main__":

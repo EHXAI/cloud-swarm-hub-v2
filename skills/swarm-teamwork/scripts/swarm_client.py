@@ -201,13 +201,15 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("workspace")
 
     r = sub.add_parser("register")
-    r.add_argument("--id", required=True)
+    r.add_argument("--id", default="auto", help="Agent ID, or auto (default) for unlimited zero-numbering scaling")
     r.add_argument("--name", default=None)
     r.add_argument("--provider", default="antigravity")
     r.add_argument("--tier", default="high")
     r.add_argument("--role", default="auto")
     r.add_argument("--transport", default=None)
     r.add_argument("--max-slots", type=int, default=1)
+    r.add_argument("--capabilities", default=None, help="Comma-separated capability list")
+    r.add_argument("--tags", default=None, help="Comma-separated tag list")
 
     n = sub.add_parser("next")
     n.add_argument("--agent", required=True)
@@ -261,7 +263,85 @@ def build_parser() -> argparse.ArgumentParser:
     qe.add_argument("--agent", required=True)
     qe.add_argument("--reason", default="quota_exhausted")
 
+    # --- v2 subcommands ---
+    ack = sub.add_parser("ack")
+    ack.add_argument("--agent", required=True)
+    ack.add_argument("--delivery", "--delivery-id", dest="delivery", required=True)
+
+    dereg = sub.add_parser("deregister")
+    dereg.add_argument("--agent", required=True)
+
+    drain = sub.add_parser("drain")
+    drain.add_argument("--agent", required=True)
+
+    bget = sub.add_parser("bundle-get")
+    bget.add_argument("--id", required=True)
+
+    bapply = sub.add_parser("bundle-apply")
+    bapply.add_argument("--id", required=True)
+    bapply.add_argument("--dir", default=".")
+
+    ctx_set = sub.add_parser("context-set")
+    ctx_set.add_argument("--key", required=True)
+    ctx_set.add_argument("--value", default=None, help="Omit to read the value from stdin")
+    ctx_set.add_argument("--sender", default="coordinator")
+
+    ctx_get = sub.add_parser("context-get")
+    ctx_get.add_argument("--key", required=True)
+
+    sub.add_parser("context-list")
+
+    ctx_del = sub.add_parser("context-delete")
+    ctx_del.add_argument("--key", required=True)
+
+    cancel = sub.add_parser("task-cancel")
+    cancel.add_argument("--id", required=True)
+
+    sub.add_parser("metrics")
+
     return p
+
+
+def _split_csv(value: str | None) -> list[str]:
+    if not value:
+        return []
+    return [item.strip() for item in value.split(",") if item.strip()]
+
+
+def _validate_bundle_rel_path(path: str) -> str:
+    """Reject traversal / absolute / .git paths before any bundle file is written."""
+    if "\x00" in path:
+        raise ValueError(f"Invalid null byte in path: {path!r}")
+    raw = path.strip().replace("\\", "/")
+    if raw.startswith("/") or (len(raw) >= 2 and raw[1] == ":"):
+        raise ValueError(f"Absolute paths are forbidden: {path!r}")
+    parts = [part for part in raw.split("/") if part not in ("", ".")]
+    if not parts:
+        raise ValueError(f"Empty path is forbidden: {path!r}")
+    if any(part == ".." for part in parts):
+        raise ValueError(f"Path traversal ('..') is forbidden: {path!r}")
+    if parts[0] == ".git":
+        raise ValueError(f"Modifying '.git' is forbidden: {path!r}")
+    return "/".join(parts)
+
+
+def apply_bundle_files(bundle: dict[str, Any], target_dir: Path) -> dict[str, Any]:
+    """Write/delete bundle files under target_dir, validating every path first."""
+    files = bundle.get("files") or []
+    validated = [(_validate_bundle_rel_path(str(f.get("path", ""))), f) for f in files]
+    root = Path(target_dir)
+    root.mkdir(parents=True, exist_ok=True)
+    applied: list[str] = []
+    for rel, item in validated:
+        dest = root / rel
+        if item.get("action") == "delete":
+            if dest.exists():
+                dest.unlink()
+        else:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_text(str(item.get("content", "")), encoding="utf-8")
+        applied.append(rel)
+    return {"applied": True, "bundle_id": bundle.get("id"), "dir": str(root), "files": applied}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -289,6 +369,10 @@ def main(argv: list[str] | None = None) -> int:
             gate.extend(["--name", args.name])
         if args.transport:
             gate.extend(["--transport", args.transport])
+        if args.capabilities:
+            gate.extend(["--capabilities", args.capabilities])
+        if args.tags:
+            gate.extend(["--tags", args.tags])
         body = {
             "id": args.id,
             "name": args.name,
@@ -297,6 +381,8 @@ def main(argv: list[str] | None = None) -> int:
             "role": args.role,
             "transport": args.transport,
             "max_slots": args.max_slots,
+            "capabilities": _split_csv(args.capabilities),
+            "tags": _split_csv(args.tags),
         }
         res = client.invoke(gate, "POST", "/api/nodes/register", body)
     elif cmd == "next":
@@ -379,6 +465,59 @@ def main(argv: list[str] | None = None) -> int:
             f"/api/nodes/{urllib.parse.quote(args.agent)}/quota_exhausted",
             {"reason": args.reason},
         )
+    elif cmd == "ack":
+        res = client.invoke(
+            ["ack", "--agent", args.agent, "--delivery", args.delivery],
+            "POST", "/api/deliveries/ack",
+            {"agent_id": args.agent, "delivery_id": args.delivery},
+        )
+    elif cmd == "deregister":
+        res = client.invoke(
+            ["deregister", "--agent", args.agent],
+            "DELETE", f"/api/nodes/{urllib.parse.quote(args.agent)}",
+        )
+    elif cmd == "drain":
+        res = client.invoke(
+            ["drain", "--agent", args.agent],
+            "POST", f"/api/nodes/{urllib.parse.quote(args.agent)}/drain", {},
+        )
+    elif cmd == "bundle-get":
+        res = client.invoke(
+            ["bundle-get", "--id", args.id],
+            "GET", f"/api/bundles/{urllib.parse.quote(args.id)}",
+        )
+    elif cmd == "bundle-apply":
+        bundle = client.invoke(
+            ["bundle-get", "--id", args.id],
+            "GET", f"/api/bundles/{urllib.parse.quote(args.id)}",
+        )
+        res = apply_bundle_files(bundle, Path(args.dir))
+    elif cmd == "context-set":
+        value = args.value if args.value is not None else sys.stdin.read().strip()
+        res = client.invoke(
+            ["context-set", "--key", args.key, "--value", value, "--sender", args.sender],
+            "PUT", f"/api/context/{urllib.parse.quote(args.key)}",
+            {"value": value, "updated_by": args.sender},
+        )
+    elif cmd == "context-get":
+        res = client.invoke(
+            ["context-get", "--key", args.key],
+            "GET", f"/api/context/{urllib.parse.quote(args.key)}",
+        )
+    elif cmd == "context-list":
+        res = client.invoke(["context-list"], "GET", "/api/context")
+    elif cmd == "context-delete":
+        res = client.invoke(
+            ["context-delete", "--key", args.key],
+            "DELETE", f"/api/context/{urllib.parse.quote(args.key)}",
+        )
+    elif cmd == "task-cancel":
+        res = client.invoke(
+            ["task-cancel", "--id", args.id],
+            "DELETE", f"/api/tasks/{urllib.parse.quote(args.id)}",
+        )
+    elif cmd == "metrics":
+        res = client.invoke(["metrics"], "GET", "/api/metrics")
     else:
         raise ValueError(f"Unsupported command: {cmd}")
 

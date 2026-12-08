@@ -26,6 +26,7 @@ if str(SCRIPT_DIR) not in sys.path:
 from swarm_client import SwarmClient  # noqa: E402
 
 SESSION_FILE = ".muse_session.json"
+CONTEXT_FILE = ".muse_context.json"
 IGNORE_PARTS = {
     ".git",
     "__pycache__",
@@ -36,6 +37,7 @@ IGNORE_PARTS = {
     ".mypy_cache",
     ".ruff_cache",
     SESSION_FILE,
+    CONTEXT_FILE,
 }
 
 
@@ -78,9 +80,23 @@ def pull_workspace(client: SwarmClient, agent_id: str, workdir: Path) -> dict[st
     if not res.get("actionable"):
         return {"actionable": False, "reason": res.get("reason", "idle"), "tasks": []}
 
+    # Best-effort two-phase delivery ack (ignored on v1 hubs without ack).
+    delivery_id = res.get("delivery_id")
+    if delivery_id:
+        try:
+            client.invoke(
+                gate_args=["ack", "--agent", agent_id, "--delivery", str(delivery_id)],
+                http_method="POST",
+                http_path="/api/deliveries/ack",
+                body={"agent_id": agent_id, "delivery_id": delivery_id},
+            )
+        except Exception:
+            pass
+
     workdir.mkdir(parents=True, exist_ok=True)
     baseline_hashes: dict[str, str] = {}
     workspace = res.get("workspace")
+    commit_sha = (workspace or {}).get("commit_sha")
     if workspace and isinstance(workspace.get("files"), dict):
         for rel_path, content in workspace["files"].items():
             clean_rel = rel_path.lstrip("/")
@@ -90,6 +106,33 @@ def pull_workspace(client: SwarmClient, agent_id: str, workdir: Path) -> dict[st
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text(content, encoding="utf-8")
             baseline_hashes[clean_rel] = _sha256_text(content)
+    else:
+        # Clone fallback: Hub has no repo configured (workspace is null), so
+        # shallow-clone the goal repo and compute baseline hashes locally.
+        goal = res.get("goal") or {}
+        repo_url = goal.get("repo_url") if isinstance(goal, dict) else None
+        existing = [p for p in workdir.iterdir() if p.name not in {SESSION_FILE, CONTEXT_FILE}]
+        if repo_url and not existing:
+            clone = subprocess.run(
+                ["git", "clone", "--depth", "1", str(repo_url), str(workdir)],
+                capture_output=True, text=True, timeout=180,
+            )
+            if clone.returncode == 0:
+                baseline_hashes = {
+                    rel: digest for rel, (digest, _text) in _scan_workdir(workdir).items()
+                }
+                head = subprocess.run(
+                    ["git", "-C", str(workdir), "rev-parse", "HEAD"],
+                    capture_output=True, text=True, timeout=30,
+                )
+                if head.returncode == 0:
+                    commit_sha = head.stdout.strip() or commit_sha
+
+    context = res.get("context") or {}
+    if isinstance(context, dict):
+        (workdir / CONTEXT_FILE).write_text(
+            json.dumps(context, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
 
     tasks = res.get("tasks") or []
     session = {
@@ -101,7 +144,9 @@ def pull_workspace(client: SwarmClient, agent_id: str, workdir: Path) -> dict[st
         "tasks": tasks,
         "messages": res.get("messages") or [],
         "baseline_hashes": baseline_hashes,
-        "commit_sha": (workspace or {}).get("commit_sha"),
+        "commit_sha": commit_sha,
+        "delivery_id": delivery_id,
+        "context": context if isinstance(context, dict) else {},
     }
     (workdir / SESSION_FILE).write_text(json.dumps(session, ensure_ascii=False, indent=2), encoding="utf-8")
 
@@ -113,6 +158,8 @@ def pull_workspace(client: SwarmClient, agent_id: str, workdir: Path) -> dict[st
         "task_ids": session["task_ids"],
         "tasks": tasks,
         "messages": session["messages"],
+        "context": session["context"],
+        "delivery_id": delivery_id,
     }
 
 
