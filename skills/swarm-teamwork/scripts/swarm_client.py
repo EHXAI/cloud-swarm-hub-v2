@@ -190,7 +190,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Cloud Swarm Hub Agent Client (SSH-RPC Password/Key or HTTP)")
     p.add_argument("--ssh", default=None, help="SSH target, e.g. swarm@203.0.113.10")
     p.add_argument("--password", default=None, help="SSH password for locked swarm user (or SWARM_SSH_PASSWORD env)")
-    p.add_argument("--key", default=None, help="Optional path to SSH private key (or SWARM_SSH_KEY env)")
+    p.add_argument("--key", dest="ssh_key", default=None, help="Optional path to SSH private key (or SWARM_SSH_KEY env)")
     p.add_argument("--port", type=int, default=None, help="SSH port (default 22)")
     p.add_argument("--hub-url", default=None, help="HTTP Hub URL (fallback if --ssh omitted)")
     p.add_argument("--token", default=None, help="SWARM_API_TOKEN for HTTP mode")
@@ -282,17 +282,17 @@ def build_parser() -> argparse.ArgumentParser:
     bapply.add_argument("--dir", default=".")
 
     ctx_set = sub.add_parser("context-set")
-    ctx_set.add_argument("--key", required=True)
+    ctx_set.add_argument("--key", dest="context_key", required=True)
     ctx_set.add_argument("--value", default=None, help="Omit to read the value from stdin")
     ctx_set.add_argument("--sender", default="coordinator")
 
     ctx_get = sub.add_parser("context-get")
-    ctx_get.add_argument("--key", required=True)
+    ctx_get.add_argument("--key", dest="context_key", required=True)
 
     sub.add_parser("context-list")
 
     ctx_del = sub.add_parser("context-delete")
-    ctx_del.add_argument("--key", required=True)
+    ctx_del.add_argument("--key", dest="context_key", required=True)
 
     cancel = sub.add_parser("task-cancel")
     cancel.add_argument("--id", required=True)
@@ -349,7 +349,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     client = SwarmClient(
         ssh_target=args.ssh,
-        ssh_key=args.key,
+        ssh_key=args.ssh_key,
         ssh_password=args.password,
         ssh_port=args.port,
         hub_url=args.hub_url,
@@ -495,21 +495,21 @@ def main(argv: list[str] | None = None) -> int:
     elif cmd == "context-set":
         value = args.value if args.value is not None else sys.stdin.read().strip()
         res = client.invoke(
-            ["context-set", "--key", args.key, "--value", value, "--sender", args.sender],
-            "PUT", f"/api/context/{urllib.parse.quote(args.key)}",
+            ["context-set", "--key", args.context_key, "--value", value, "--sender", args.sender],
+            "PUT", f"/api/context/{urllib.parse.quote(args.context_key)}",
             {"value": value, "updated_by": args.sender},
         )
     elif cmd == "context-get":
         res = client.invoke(
-            ["context-get", "--key", args.key],
-            "GET", f"/api/context/{urllib.parse.quote(args.key)}",
+            ["context-get", "--key", args.context_key],
+            "GET", f"/api/context/{urllib.parse.quote(args.context_key)}",
         )
     elif cmd == "context-list":
         res = client.invoke(["context-list"], "GET", "/api/context")
     elif cmd == "context-delete":
         res = client.invoke(
-            ["context-delete", "--key", args.key],
-            "DELETE", f"/api/context/{urllib.parse.quote(args.key)}",
+            ["context-delete", "--key", args.context_key],
+            "DELETE", f"/api/context/{urllib.parse.quote(args.context_key)}",
         )
     elif cmd == "task-cancel":
         res = client.invoke(

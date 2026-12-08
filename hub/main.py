@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
+import threading
 import secrets
 import time
 from contextlib import asynccontextmanager
@@ -11,7 +13,8 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.middleware.gzip import GZipMiddleware
+from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 from hub.config import HubConfig, load_config
@@ -37,6 +40,13 @@ from hub.models import (
 from hub.router import claim_next_work, handle_quota_exhausted
 
 DASHBOARD_DIR = Path(__file__).resolve().parent.parent / "dashboard"
+
+# WebSocket / realtime tuning (module-level so tests can monkeypatch short values).
+WS_PING_INTERVAL_SECONDS = 20.0
+WS_MAX_MISSED_PINGS = 3
+BROADCAST_SEND_TIMEOUT_SECONDS = 2.5
+REPO_INFO_CACHE_TTL_SECONDS = 3.0
+SSE_KEEPALIVE_SECONDS = 15.0
 
 
 class LiveBroker:
@@ -158,14 +168,19 @@ class LiveBroker:
         if not self._ws_clients:
             return
         message = {"type": event_type, "version": self._version, "state": state_payload}
-        stale: list[WebSocket] = []
-        for ws in list(self._ws_clients):
-            try:
-                await ws.send_json(message)
-            except Exception:
-                stale.append(ws)
-        for ws in stale:
-            self._ws_clients.discard(ws)
+        clients = list(self._ws_clients)
+
+        async def _send(ws: WebSocket) -> None:
+            await asyncio.wait_for(
+                ws.send_json(message), timeout=BROADCAST_SEND_TIMEOUT_SECONDS
+            )
+
+        results = await asyncio.gather(
+            *(_send(ws) for ws in clients), return_exceptions=True
+        )
+        for ws, result in zip(clients, results):
+            if isinstance(result, BaseException):
+                self._ws_clients.discard(ws)
 
 
 def _extract_token(
@@ -277,13 +292,30 @@ def create_app(config: HubConfig | None = None) -> FastAPI:
         r3 = db.reclaim_stale_nodes()
         return bool(r1 or r2 or r3)
 
+    _repo_info_cache: dict[str, Any] = {"at": 0.0, "value": None}
+    _repo_info_lock = threading.Lock()
+
+    def _cached_repo_info() -> Any:
+        now = time.monotonic()
+        with _repo_info_lock:
+            if (
+                _repo_info_cache["value"] is not None
+                and now - _repo_info_cache["at"] < REPO_INFO_CACHE_TTL_SECONDS
+            ):
+                return _repo_info_cache["value"]
+            value = git_sync.repo_info()
+            _repo_info_cache["at"] = now
+            _repo_info_cache["value"] = value
+            return value
+
     def build_state_snapshot() -> dict[str, Any]:
         _run_reclaim_cycle()
         repo_configured = git_sync.is_configured()
         return {
+            "version": broker.version,
             "routing_policy": db.get_routing_policy(),
             "repo_configured": repo_configured,
-            "repo_info": git_sync.repo_info(),
+            "repo_info": _cached_repo_info(),
             "goals": [g.model_dump() for g in db.list_goals()],
             "nodes": [n.model_dump() for n in db.list_nodes()],
             "tasks": [t.model_dump() for t in db.list_tasks()],
@@ -330,6 +362,21 @@ def create_app(config: HubConfig | None = None) -> FastAPI:
         openapi_url=None if stealth_mode else "/openapi.json",
         lifespan=lifespan,
     )
+
+    class _SSESafeGZipMiddleware:
+        """Apply GZip compression to normal HTTP responses while bypassing SSE streams."""
+
+        def __init__(self, asgi_app: Any, minimum_size: int = 500) -> None:
+            self.raw_app = asgi_app
+            self.gzip_app = GZipMiddleware(asgi_app, minimum_size=minimum_size)
+
+        async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+            if scope.get("type") == "http" and scope.get("path", "").endswith("/api/events"):
+                await self.raw_app(scope, receive, send)
+                return
+            await self.gzip_app(scope, receive, send)
+
+    app.add_middleware(_SSESafeGZipMiddleware, minimum_size=500)
     app.state.config = cfg
     app.state.db = db
     app.state.git_sync = git_sync
@@ -343,10 +390,16 @@ def create_app(config: HubConfig | None = None) -> FastAPI:
         if not provided or not secrets.compare_digest(provided, cfg.api_token):
             raise HTTPException(status_code=401, detail="Invalid or missing SWARM_API_TOKEN.")
 
+    class _RevalidateStaticFiles(StaticFiles):
+        async def get_response(self, path: str, scope: Any) -> Any:
+            resp = await super().get_response(path, scope)
+            resp.headers["Cache-Control"] = "no-cache"
+            return resp
+
     # ---------- Static Dashboard (Secret URL Path when SWARM_DASHBOARD_PATH is set) ----------
     static_mount = f"/{secret_slug}/static" if stealth_mode else "/static"
     if DASHBOARD_DIR.exists():
-        app.mount(static_mount, StaticFiles(directory=str(DASHBOARD_DIR)), name="static")
+        app.mount(static_mount, _RevalidateStaticFiles(directory=str(DASHBOARD_DIR)), name="static")
 
     def render_dashboard_html() -> HTMLResponse:
         index_path = DASHBOARD_DIR / "index.html"
@@ -386,8 +439,67 @@ def create_app(config: HubConfig | None = None) -> FastAPI:
 
     # ---------- State, Metrics & Routing Policy ----------
     @app.get("/api/state", dependencies=[Depends(require_auth)])
-    async def get_state() -> dict[str, Any]:
+    async def get_state(
+        since_version: int | None = Query(default=None),
+    ) -> dict[str, Any]:
+        if since_version is not None:
+            changed = await asyncio.to_thread(_run_reclaim_cycle)
+            if changed:
+                broker.notify_targets(set())
+            if since_version >= broker.version:
+                return {"unchanged": True, "version": broker.version}
         return await asyncio.to_thread(build_state_snapshot)
+
+    @app.get("/api/events")
+    async def get_events(
+        request: Request,
+        token: str | None = Query(default=None),
+        once: bool = Query(default=False),
+        x_swarm_token: str | None = Header(default=None),
+        authorization: str | None = Header(default=None),
+    ) -> StreamingResponse:
+        provided = token or _extract_token(x_swarm_token, authorization)
+        if not provided or not secrets.compare_digest(provided, cfg.api_token):
+            raise HTTPException(status_code=401, detail="Invalid or missing SWARM_API_TOKEN.")
+
+        async def _event_stream():
+            snap = await asyncio.to_thread(build_state_snapshot)
+            last_version = broker.version
+            payload = {"type": "snapshot", "version": last_version, "state": snap}
+            yield f"event: snapshot\ndata: {json.dumps(payload)}\n\n"
+            if once:
+                return
+            while not await request.is_disconnected():
+                changed = await broker.wait_for_change(
+                    last_version, timeout=SSE_KEEPALIVE_SECONDS
+                )
+                if await request.is_disconnected():
+                    break
+                if changed:
+                    snap = await asyncio.to_thread(build_state_snapshot)
+                    last_version = broker.version
+                    payload = {"type": "state", "version": last_version, "state": snap}
+                    yield f"event: state\ndata: {json.dumps(payload)}\n\n"
+                else:
+                    yield ": keepalive\n\n"
+
+        return StreamingResponse(
+            _event_stream(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache, no-transform",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
+        )
+
+    @app.get("/api/events/poll", dependencies=[Depends(require_auth)])
+    async def poll_events(since_version: int = Query(default=-1)) -> dict[str, Any]:
+        current_version = broker.version
+        if since_version >= 0 and current_version == since_version:
+            return {"changed": False, "version": current_version}
+        snap = await asyncio.to_thread(build_state_snapshot)
+        return {"changed": True, "version": broker.version, "state": snap}
 
     @app.get("/api/metrics", dependencies=[Depends(require_auth)])
     async def get_metrics() -> dict[str, Any]:
@@ -834,14 +946,46 @@ def create_app(config: HubConfig | None = None) -> FastAPI:
         try:
             snap = await asyncio.to_thread(build_state_snapshot)
             await ws.send_json({"type": "snapshot", "version": broker.version, "state": snap})
+            missed_pings = 0
             while True:
-                # Keepalive / optional ping from client
-                text = await ws.receive_text()
-                if text == "ping":
-                    await ws.send_json({"type": "pong"})
+                try:
+                    text = await asyncio.wait_for(
+                        ws.receive_text(), timeout=WS_PING_INTERVAL_SECONDS
+                    )
+                except asyncio.TimeoutError:
+                    missed_pings += 1
+                    if missed_pings >= WS_MAX_MISSED_PINGS:
+                        # Client sent nothing (no ping/pong/activity) for a
+                        # bounded window: treat as dead/half-open and clean up.
+                        try:
+                            await ws.close(code=4408)
+                        except Exception:
+                            pass
+                        break
+                    await ws.send_json({"type": "ping", "version": broker.version})
+                    continue
+                missed_pings = 0
+                msg_type = text.strip()
+                if msg_type.startswith("{"):
+                    try:
+                        parsed = json.loads(msg_type)
+                    except (ValueError, TypeError):
+                        parsed = None
+                    if isinstance(parsed, dict):
+                        msg_type = str(parsed.get("type", ""))
+                if msg_type == "ping":
+                    await ws.send_json({"type": "pong", "version": broker.version})
+                elif msg_type == "sync":
+                    snap = await asyncio.to_thread(build_state_snapshot)
+                    await ws.send_json(
+                        {"type": "snapshot", "version": broker.version, "state": snap}
+                    )
+                # "pong" and anything else: activity noted, nothing to send.
         except WebSocketDisconnect:
-            broker.disconnect(ws)
+            pass
         except Exception:
+            pass
+        finally:
             broker.disconnect(ws)
 
     return app

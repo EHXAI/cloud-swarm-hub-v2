@@ -3,16 +3,24 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Cloud Swarm Hub — Multi-AI Teamwork Control</title>
-  <meta name="description" content="Live bilingual control dashboard for orchestrating Antigravity, Gemini, Muse, and Claude agents in a unified Swarm." />
+  <title>Cloud Swarm Hub — Multi-AI Swarm &amp; Teamwork Studio</title>
+  <meta name="description" content="Live bilingual Gemini-inspired control studio for orchestrating Antigravity, Gemini, Muse, and Claude agents across SWARM and TEAMWORK modes." />
   <link rel="stylesheet" href="/static/styles.css" />
 </head>
-<body>
+<body data-view="overview">
+  <!-- Non-blocking Toast Stack -->
+  <div id="toast-stack" class="toast-stack" aria-live="polite" aria-atomic="true"></div>
+
   <!-- Token Auth Modal -->
   <div id="auth-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="auth-title">
     <div class="modal-card">
-      <h2 id="auth-title" data-i18n="authTitle">Connect to Cloud Swarm Hub</h2>
-      <p class="muted" data-i18n="authSubtitle">Enter your SWARM_API_TOKEN to unlock live WebSocket telemetry and controls.</p>
+      <div class="modal-brand-row">
+        <svg class="brand-mark" viewBox="0 0 24 24" width="24" height="24" aria-hidden="true">
+          <path d="M12 2L14.6 9.4L22 12L14.6 14.6L12 22L9.4 14.6L2 12L9.4 9.4Z" fill="currentColor"/>
+        </svg>
+        <h2 id="auth-title" data-i18n="authTitle">Connect to Cloud Swarm Hub</h2>
+      </div>
+      <p class="muted" data-i18n="authSubtitle">Enter your SWARM_API_TOKEN to unlock live telemetry, SWARM topology, and TEAMWORK controls.</p>
       <form id="auth-form" class="stack-sm">
         <label class="field-label" for="token-input" data-i18n="apiTokenLabel">API Token</label>
         <input id="token-input" type="password" autocomplete="off" data-i18n-placeholder="tokenPlaceholder" placeholder="Enter SWARM_API_TOKEN" required />
@@ -22,13 +30,77 @@
     </div>
   </div>
 
+  <!-- Command Palette Modal (Ctrl+K / Cmd+K) -->
+  <div id="palette-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="palette-title">
+    <div class="modal-card modal-palette">
+      <div class="panel-head">
+        <h2 id="palette-title" data-i18n="paletteTitle">Command Palette</h2>
+        <button type="button" id="btn-close-palette" class="btn btn-ghost btn-small" data-i18n="closeBtn">Close</button>
+      </div>
+      <input id="palette-input" type="search" autocomplete="off" data-i18n-placeholder="palettePh" placeholder="Jump to view, agent, policy, or slash command..." />
+      <div id="palette-results" class="palette-results"></div>
+    </div>
+  </div>
+
+  <!-- New Task Modal -->
+  <div id="new-task-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="new-task-title">
+    <div class="modal-card modal-wide">
+      <div class="panel-head">
+        <h2 id="new-task-title" data-i18n="newTaskTitle">Create Task</h2>
+        <button type="button" id="btn-close-new-task" class="btn btn-ghost btn-small" data-i18n="closeBtn">Close</button>
+      </div>
+      <form id="new-task-form" class="stack-sm">
+        <input id="nt-title" type="text" data-i18n-placeholder="taskTitlePh" placeholder="Task title" required />
+        <textarea id="nt-desc" rows="3" data-i18n-placeholder="taskDescPh" placeholder="Implementation instructions & requirements..." required></textarea>
+        <div class="form-grid">
+          <label class="field-label"><span data-i18n="taskKindLabel">Kind</span>
+            <select id="nt-kind">
+              <option value="feature" selected>feature</option>
+              <option value="bugfix">bugfix</option>
+              <option value="architecture">architecture</option>
+              <option value="test">test</option>
+              <option value="refactor">refactor</option>
+              <option value="docs">docs</option>
+            </select>
+          </label>
+          <label class="field-label"><span data-i18n="taskDiffLabel">Difficulty</span>
+            <select id="nt-diff">
+              <option value="low">low</option>
+              <option value="medium" selected>medium</option>
+              <option value="high">high</option>
+            </select>
+          </label>
+          <label class="field-label"><span data-i18n="taskWaveLabel">Wave</span>
+            <input id="nt-wave" type="number" min="0" max="100" value="1" />
+          </label>
+          <label class="field-label"><span data-i18n="taskProviderLabel">Preferred Provider</span>
+            <select id="nt-provider">
+              <option value="" data-i18n="providerAuto">Auto (policy)</option>
+              <option value="muse">muse</option>
+              <option value="antigravity">antigravity</option>
+              <option value="claude">claude</option>
+              <option value="gemini">gemini</option>
+              <option value="gpt">gpt</option>
+            </select>
+          </label>
+        </div>
+        <input id="nt-paths" type="text" dir="ltr" data-i18n-placeholder="taskPathsPh" placeholder="Owned paths (comma-separated, e.g. dashboard/app.js, tests/test_ui.py)" />
+        <input id="nt-test" type="text" dir="ltr" data-i18n-placeholder="taskTestPh" placeholder="Test command (optional, e.g. pytest tests -q)" />
+        <input id="nt-criteria" type="text" data-i18n-placeholder="taskCriteriaPh" placeholder="Acceptance criteria (optional)" />
+        <div class="modal-actions">
+          <span id="nt-goal-hint" class="muted"></span>
+          <button type="submit" class="btn btn-primary" data-i18n="createTaskBtn">Queue Task</button>
+        </div>
+      </form>
+    </div>
+  </div>
 
   <!-- Add Agent Generator Modal -->
   <div id="add-agent-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="add-agent-title">
     <div class="modal-card modal-wide">
       <div class="panel-head">
         <h2 id="add-agent-title" data-i18n="addAgentTitle">Add Agent</h2>
-        <button type="button" id="btn-close-add-agent" class="btn btn-ghost" data-i18n="closeBtn">Close</button>
+        <button type="button" id="btn-close-add-agent" class="btn btn-ghost btn-small" data-i18n="closeBtn">Close</button>
       </div>
       <p class="muted" data-i18n="addAgentSubtitle">Generate a ready-to-paste join prompt. Default ID "auto" scales to unlimited agents with zero manual numbering.</p>
       <form id="add-agent-form" class="form-grid">
@@ -79,7 +151,7 @@
     <div class="modal-card modal-wide">
       <div class="panel-head">
         <h2 id="bundle-title" data-i18n="bundleTitle">Bundle</h2>
-        <button type="button" id="btn-close-bundle" class="btn btn-ghost" data-i18n="closeBtn">Close</button>
+        <button type="button" id="btn-close-bundle" class="btn btn-ghost btn-small" data-i18n="closeBtn">Close</button>
       </div>
       <div id="bundle-meta" class="node-tags"></div>
       <p id="bundle-summary" class="task-desc"></p>
@@ -90,17 +162,41 @@
     </div>
   </div>
 
+  <!-- Task Inspector Slide-Over Drawer -->
+  <div id="task-drawer-backdrop" class="task-drawer-backdrop hidden" role="dialog" aria-modal="true" aria-label="Task Inspector">
+    <aside class="task-drawer" id="task-drawer-panel">
+      <div class="drawer-top-bar">
+        <span class="meta-tag" data-i18n="taskInspectorLabel">Task Inspector</span>
+        <button type="button" id="btn-close-task-drawer" class="btn btn-ghost btn-small" data-i18n="closeBtn">Close</button>
+      </div>
+      <div id="task-drawer-body"></div>
+    </aside>
+  </div>
+
   <!-- Top Navigation Bar -->
   <header class="topbar">
     <div class="topbar-brand">
-      <h1>Cloud Swarm Hub</h1>
-      <span id="ws-status" class="status-chip status-offline">Offline</span>
+      <span class="brand-badge" aria-hidden="true">
+        <svg class="brand-mark" viewBox="0 0 24 24" width="18" height="18">
+          <path d="M12 2L14.6 9.4L22 12L14.6 14.6L12 22L9.4 14.6L2 12L9.4 9.4Z" fill="currentColor"/>
+        </svg>
+      </span>
+      <div class="brand-text">
+        <h1>Cloud Swarm Hub</h1>
+      </div>
+      <button type="button" id="ws-status" class="status-chip status-offline" title="Click to sync &amp; reconnect">Offline</button>
     </div>
+
+    <nav class="view-tabs" role="tablist" aria-label="Dashboard views">
+      <button type="button" class="view-tab active" role="tab" aria-selected="true" data-view-target="overview" data-i18n="viewOverview">Overview</button>
+      <button type="button" class="view-tab" role="tab" aria-selected="false" data-view-target="swarm">SWARM</button>
+      <button type="button" class="view-tab" role="tab" aria-selected="false" data-view-target="teamwork">TEAMWORK</button>
+    </nav>
 
     <div class="topbar-controls">
       <div class="policy-group" role="group" aria-label="Coding Routing Policy">
         <span class="policy-label" data-i18n="codingSplit">Coding Split</span>
-        <button type="button" class="policy-btn" data-policy="save_ag" id="pol-save_ag" data-i18n="polSaveAg">Save AG (Muse Heavy)</button>
+        <button type="button" class="policy-btn" data-policy="save_ag" id="pol-save_ag" data-i18n="polSaveAg">Save AG</button>
         <button type="button" class="policy-btn" data-policy="balanced" id="pol-balanced" data-i18n="polBalanced">Balanced</button>
         <button type="button" class="policy-btn" data-policy="all_hands" id="pol-all_hands" data-i18n="polAllHands">All-Hands</button>
       </div>
@@ -108,6 +204,10 @@
         <button type="button" class="policy-btn" data-lang="en" id="lang-en">EN</button>
         <button type="button" class="policy-btn" data-lang="fa" id="lang-fa">فارسی</button>
       </div>
+      <button type="button" id="btn-theme" class="btn btn-ghost btn-icon" aria-label="Toggle theme" title="Toggle theme">◐</button>
+      <button type="button" id="btn-palette" class="btn btn-ghost btn-kbd" title="Command Palette (Ctrl+K)">
+        <span data-i18n="cmdBtn">Commands</span> <kbd>⌘K</kbd>
+      </button>
       <button type="button" id="btn-add-agent" class="btn btn-primary" data-i18n="addAgentBtn">+ Add Agent</button>
       <button type="button" id="btn-token" class="btn btn-ghost" data-i18n="tokenBtn">Token</button>
     </div>
@@ -115,6 +215,30 @@
 
   <!-- Main Workspace -->
   <main class="layout">
+    <!-- Gemini-Inspired Unified Command & Prompt Composer -->
+    <section class="gemini-composer" id="gemini-composer-bar" aria-label="Swarm Command Composer">
+      <form id="studio-composer-form" class="composer-shell">
+        <div class="composer-input-row">
+          <svg class="composer-spark" viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
+            <path d="M12 2L14.6 9.4L22 12L14.6 14.6L12 22L9.4 14.6L2 12L9.4 9.4Z" fill="currentColor"/>
+          </svg>
+          <input id="studio-composer-input" type="text" autocomplete="off" data-i18n-placeholder="studioComposerPh" placeholder="Ask @coordinator, or type /swarm, /teamwork, /goal, /task, /policy..." />
+          <button type="submit" class="btn btn-primary composer-send" data-i18n="runCmdBtn">Run</button>
+        </div>
+        <div id="composer-autocomplete" class="autocomplete-popover hidden" role="listbox"></div>
+        <div class="composer-chips">
+          <button type="button" class="composer-pill" dir="ltr" data-composer-insert="/swarm ">SWARM</button>
+          <button type="button" class="composer-pill" dir="ltr" data-composer-insert="/teamwork ">TEAMWORK</button>
+          <button type="button" class="composer-pill" dir="ltr" data-composer-insert="/goal ">/goal</button>
+          <button type="button" class="composer-pill" dir="ltr" data-composer-insert="/task ">/task</button>
+          <button type="button" class="composer-pill" dir="ltr" data-composer-insert="/policy ">/policy</button>
+          <button type="button" class="composer-pill" dir="ltr" data-composer-insert="/swap ">/swap</button>
+          <button type="button" class="composer-pill" data-composer-action="reconnect" data-i18n="syncNowPill">Sync Now</button>
+          <span id="composer-latency" class="composer-meta mono" dir="ltr"></span>
+        </div>
+      </form>
+    </section>
+
     <!-- Summary Telemetry Strip -->
     <section class="metrics-strip" aria-label="Swarm Summary">
       <div class="metric-item">
@@ -135,11 +259,33 @@
       </div>
     </section>
 
+    <!-- SWARM View: Interactive SVG Topology Studio + Role Topology -->
+    <section id="swarm-topology-panel" class="panel view-panel" aria-labelledby="swarm-topology-heading">
+      <div class="panel-head">
+        <h2 id="swarm-topology-heading">SWARM</h2>
+        <span class="meta-tag" data-i18n="swarmTopologySub">Live agent topology</span>
+      </div>
+      <div id="swarm-studio-root" class="swarm-studio-root"></div>
+      <div id="swarm-topology" class="swarm-topology"></div>
+    </section>
+
+    <!-- TEAMWORK View: Goal / Waves / Pipeline Summary -->
+    <section id="teamwork-summary-panel" class="panel view-panel" aria-labelledby="teamwork-summary-heading">
+      <div class="panel-head">
+        <h2 id="teamwork-summary-heading">TEAMWORK</h2>
+        <div class="panel-head-actions">
+          <span class="meta-tag" data-i18n="teamworkSummarySub">Goal, waves and delivery pipeline</span>
+          <button type="button" id="btn-new-task-top" class="btn btn-primary btn-small" data-i18n="newTaskBtn">+ New Task</button>
+        </div>
+      </div>
+      <div id="teamwork-summary" class="teamwork-summary"></div>
+    </section>
+
     <!-- Primary Grid -->
     <div class="workspace-grid">
-      <!-- Left Column: Roster + New Goal -->
+      <!-- Left Column: Roster + New Goal + Context -->
       <aside class="sidebar-col">
-        <section class="panel" aria-labelledby="goal-heading">
+        <section class="panel" id="panel-goal" aria-labelledby="goal-heading">
           <div class="panel-head">
             <h2 id="goal-heading" data-i18n="launchGoal">Launch Goal</h2>
             <span id="repo-indicator" class="meta-tag">Git Mirror: —</span>
@@ -152,7 +298,7 @@
           </form>
         </section>
 
-        <section class="panel" aria-labelledby="roster-heading">
+        <section class="panel" id="panel-roster" aria-labelledby="roster-heading">
           <div class="panel-head">
             <h2 id="roster-heading" data-i18n="teamRoster">Team Roster</h2>
             <span id="roster-count" class="meta-tag mono">0 nodes</span>
@@ -202,12 +348,12 @@
           </div>
         </section>
 
-        <section class="panel" aria-labelledby="context-heading">
-          <details id="context-details">
+        <section class="panel" id="panel-context" aria-labelledby="context-heading">
+          <details id="context-details" open>
             <summary id="context-heading" data-i18n="contextTitle">Contracts &amp; Context</summary>
             <div class="panel-head">
               <span class="meta-tag" data-i18n="contextSubtitle">Shared blackboard</span>
-              <button type="button" id="btn-refresh-context" class="btn btn-ghost" data-i18n="refreshBtn">Refresh</button>
+              <button type="button" id="btn-refresh-context" class="btn btn-ghost btn-small" data-i18n="refreshBtn">Refresh</button>
             </div>
             <div id="context-list" class="context-list">
               <div class="empty-state" data-i18n="emptyContext">No context entries yet.</div>
@@ -221,20 +367,28 @@
         </section>
       </aside>
 
-      <!-- Center Column: Wave & Task Board -->
+      <!-- Center Column: Wave & Kanban Task Board -->
       <section class="panel board-col" aria-labelledby="tasks-heading">
         <div class="panel-head">
           <h2 id="tasks-heading" data-i18n="waveBoard">Wave &amp; Task Board</h2>
-          <div class="filter-pills" id="status-filters">
-            <button type="button" class="filter-btn active" data-filter="all" data-i18n="filterAll">All</button>
-            <button type="button" class="filter-btn" data-filter="active" data-i18n="filterActive">Active</button>
-            <button type="button" class="filter-btn" data-filter="review" data-i18n="filterReview">Review</button>
-            <button type="button" class="filter-btn" data-filter="done" data-i18n="filterDone">Done</button>
+          <div class="board-toolbar">
+            <div class="policy-group" role="group" aria-label="Board Layout">
+              <button type="button" class="policy-btn active" data-board-mode="waves" id="mode-waves" data-i18n="viewWaves">Waves</button>
+              <button type="button" class="policy-btn" data-board-mode="kanban" id="mode-kanban" data-i18n="viewKanban">Kanban</button>
+            </div>
+            <div class="filter-pills" id="status-filters">
+              <button type="button" class="filter-btn active" data-filter="all" data-i18n="filterAll">All</button>
+              <button type="button" class="filter-btn" data-filter="active" data-i18n="filterActive">Active</button>
+              <button type="button" class="filter-btn" data-filter="review" data-i18n="filterReview">Review</button>
+              <button type="button" class="filter-btn" data-filter="done" data-i18n="filterDone">Done</button>
+            </div>
+            <button type="button" id="btn-new-task" class="btn btn-secondary btn-small" data-i18n="newTaskBtn">+ New Task</button>
           </div>
         </div>
         <div id="tasks-container" class="tasks-grid">
           <div class="empty-state" data-i18n="emptyTasks">No tasks queued yet. Launch a Goal to wake the Coordinator.</div>
         </div>
+        <div id="kanban-container" class="kanban-host hidden"></div>
       </section>
 
       <!-- Right Column: Live @mention Board & Bundles -->
@@ -243,9 +397,17 @@
           <h2 id="feed-heading" data-i18n="sharedBoard">Shared @mention Board</h2>
           <span class="meta-tag" data-i18n="liveStream">Live Stream</span>
         </div>
+        <div class="msg-filter-row" id="msg-filters" role="group" aria-label="Message filter">
+          <button type="button" class="filter-btn active" data-msg-filter="all" data-i18n="filterMsgAll">All</button>
+          <button type="button" class="filter-btn" data-msg-filter="chat" data-i18n="filterMsgChat">Chat</button>
+          <button type="button" class="filter-btn" data-msg-filter="handoff" data-i18n="filterMsgHandoff">Handoffs</button>
+          <button type="button" class="filter-btn" data-msg-filter="question" data-i18n="filterMsgQuestion">Questions</button>
+          <button type="button" class="filter-btn" data-msg-filter="system" data-i18n="filterMsgSystem">System</button>
+        </div>
         <div id="messages-feed" class="messages-feed">
           <div class="empty-state" data-i18n="emptyMessages">Board messages, @mentions, and failover events appear here live.</div>
         </div>
+        <div id="quick-mentions-bar" class="mention-bar" aria-label="Quick mentions"></div>
         <form id="chat-form" class="chat-composer">
           <input id="chat-input" type="text" data-i18n-placeholder="chatPh" placeholder="Message team (e.g., @coordinator prioritize auth tests)..." required />
           <button type="submit" class="btn btn-primary" data-i18n="sendBtn">Send</button>
@@ -261,6 +423,8 @@
     </div>
   </main>
 
+  <script src="/static/sse_fallback.js"></script>
+  <script src="/static/gemini_studio.js"></script>
   <script src="/static/app.js"></script>
 </body>
 </html>

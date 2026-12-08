@@ -1,34 +1,64 @@
-/* Cloud Swarm Hub — Bilingual (EN / FA) Live Dashboard Controller */
+/* Cloud Swarm Hub — Bilingual (EN / FA) Gemini-Inspired Live Studio Controller */
 (() => {
   const STORAGE_KEY = "cloud_swarm_api_token";
   const LANG_KEY = "cloud_swarm_lang";
+  const THEME_KEY = "cloud_swarm_theme";
+  const BOARD_MODE_KEY = "cloud_swarm_board_mode";
   let token = localStorage.getItem(STORAGE_KEY) || "";
   let lang = localStorage.getItem(LANG_KEY) || "en";
+  let theme = localStorage.getItem(THEME_KEY) || "auto";
+  let boardMode = localStorage.getItem(BOARD_MODE_KEY) || "waves";
   let currentState = null;
   let taskFilter = "all";
+  let msgFilter = "all";
+  let selectedSwarmNodeId = null;
+  let activeDrawerTaskId = null;
   let ws = null;
   let reconnectTimer = null;
+  // WebSocket reconnect state. Invariant: at most one live socket and one
+  // reconnect timer exist at any time; events from a stale (replaced) socket
+  // are ignored via the generation/identity guard in connectWebSocket().
+  let wsGeneration = 0;
+  let reconnectAttempt = 0;
+  let heartbeatTimer = null;
+  let watchdogTimer = null;
+  let connectTimer = null;
+  let wsAuthFailed = false;
+  const WS_FIRST_RETRY_MS = 500;
+  const WS_MAX_RETRY_MS = 15000;
+  const WS_HEARTBEAT_MS = 20000;
+  const WS_WATCHDOG_MS = 35000;
+  const WS_CONNECT_TIMEOUT_MS = 8000;
   let lastWsOnline = false;
   let lastWsKey = "wsOffline";
+  let lastPingSentAt = 0;
+  let lastLatencyMs = null;
+  let fallbackMode = "ws";
+  let fallbackActive = false;
   let rosterSearch = "";
   let rosterRole = "all";
   let rosterProvider = "all";
   let rosterStatus = "all";
   let compactGrid = false;
+  let currentView = "overview";
+  let retryCountdownTimer = null;
   let contextEntries = [];
+  let liveFallback = null;
+  const Studio = window.SwarmGeminiStudio || null;
 
   const I18N = {
     en: {
       authTitle: "Connect to Cloud Swarm Hub",
-      authSubtitle: "Enter your SWARM_API_TOKEN to unlock live WebSocket telemetry and controls.",
+      authSubtitle: "Enter your SWARM_API_TOKEN to unlock live telemetry, SWARM topology, and TEAMWORK controls.",
       apiTokenLabel: "API Token",
       tokenPlaceholder: "Enter SWARM_API_TOKEN",
       connectBtn: "Connect",
       codingSplit: "Coding Split",
-      polSaveAg: "Save AG (Muse Heavy)",
+      polSaveAg: "Save AG",
       polBalanced: "Balanced",
       polAllHands: "All-Hands",
       tokenBtn: "Token",
+      cmdBtn: "Commands",
       metricGoal: "Active Goal",
       metricAgents: "Online Agents",
       metricTasks: "Tasks Done",
@@ -44,6 +74,8 @@
       quickSwap: "Quick Role Swap",
       swapBtn: "Swap",
       waveBoard: "Wave & Task Board",
+      viewWaves: "Waves",
+      viewKanban: "Kanban",
       filterAll: "All",
       filterActive: "Active",
       filterReview: "Review",
@@ -54,14 +86,16 @@
       emptyMessages: "Board messages, @mentions, and failover events appear here live.",
       chatPh: "Message team (e.g., @coordinator prioritize auth tests)...",
       sendBtn: "Send",
-      wsLive: "Live",
+      wsLive: "Live · WS",
+      wsLiveSse: "Live · SSE",
+      wsLiveSync: "Live · Sync",
       wsOffline: "Offline",
       wsAuth: "Auth Required",
       wsInvalid: "Invalid Token",
       wsReconnecting: "Reconnecting...",
       repoReady: "Git Mirror: Ready",
       repoOff: "Git Mirror: Off",
-      statusSleeping: "Sleeping • 0 tokens",
+      statusSleeping: "Sleeping · 0 tokens",
       statusWorking: "Working",
       statusExhausted: "Quota Exhausted",
       transportBundle: "1-shot bundle",
@@ -95,18 +129,41 @@
       contextSaveBtn: "Add / Update Entry", deleteBtn: "Delete",
       updatedByLabel: "by", noMatchingAgents: "No agents match these filters.",
       waveProgress: "done", inspectBtn: "Inspect",
+      viewOverview: "Overview", swarmTopologySub: "Live agent topology",
+      teamworkSummarySub: "Goal, waves and delivery pipeline",
+      roleCoordinator: "Coordinator", roleCoder: "Coders", roleVerifier: "Verifiers",
+      twGoal: "Goal", twTasksByStatus: "Tasks by status", twBundles: "Bundles",
+      twMessages: "Board messages", twContext: "Blackboard entries",
+      studioComposerPh: "Ask @coordinator, or type /swarm, /teamwork, /goal, /task, /policy...",
+      runCmdBtn: "Run", syncNowPill: "Sync Now",
+      paletteTitle: "Command Palette", palettePh: "Jump to view, agent, policy, or slash command...",
+      newTaskBtn: "+ New Task", newTaskTitle: "Create Task",
+      taskTitlePh: "Task title", taskDescPh: "Implementation instructions & requirements...",
+      taskKindLabel: "Kind", taskDiffLabel: "Difficulty", taskWaveLabel: "Wave",
+      taskProviderLabel: "Preferred Provider", providerAuto: "Auto (policy)",
+      taskPathsPh: "Owned paths (comma-separated, e.g. dashboard/app.js)",
+      taskTestPh: "Test command (optional, e.g. pytest tests -q)",
+      taskCriteriaPh: "Acceptance criteria (optional)", createTaskBtn: "Queue Task",
+      taskInspectorLabel: "Task Inspector",
+      filterMsgAll: "All", filterMsgChat: "Chat", filterMsgHandoff: "Handoffs",
+      filterMsgQuestion: "Questions", filterMsgSystem: "System",
+      toastSynced: "Connection synced", toastGoalSent: "Goal dispatched",
+      toastTaskQueued: "Task queued", toastTaskUpdated: "Task updated",
+      toastPolicySet: "Routing policy updated", toastSwapped: "Roles updated",
+      toastNoGoal: "Create an active Goal first",
     },
     fa: {
       authTitle: "اتصال به Cloud Swarm Hub",
-      authSubtitle: "توکن SWARM_API_TOKEN را وارد کنید تا داشبورد زنده و کنترل‌های تیم باز شود.",
+      authSubtitle: "توکن SWARM_API_TOKEN را وارد کنید تا داشبورد زنده، گراف SWARM و کنترل‌های TEAMWORK باز شود.",
       apiTokenLabel: "توکن API",
       tokenPlaceholder: "مقدار SWARM_API_TOKEN را وارد کنید",
       connectBtn: "اتصال",
       codingSplit: "تقسیم کدنویسی",
-      polSaveAg: "ذخیره AG (کدنویسی با Muse)",
-      polBalanced: "متوازن ۵۰/۵۰",
+      polSaveAg: "ذخیره AG",
+      polBalanced: "متوازن",
       polAllHands: "حداکثر سرعت",
       tokenBtn: "توکن",
+      cmdBtn: "دستورات",
       metricGoal: "هدف فعال",
       metricAgents: "ایجنت‌های آنلاین",
       metricTasks: "تسک‌های تکمیل‌شده",
@@ -122,6 +179,8 @@
       quickSwap: "تعویض سریع نقش",
       swapBtn: "تعویض",
       waveBoard: "بورد موج‌ها و تسک‌ها",
+      viewWaves: "موج‌ها",
+      viewKanban: "کانبان",
       filterAll: "همه",
       filterActive: "فعال",
       filterReview: "بازرسی",
@@ -132,14 +191,16 @@
       emptyMessages: "پیام‌های ایجنت‌ها، @mentionها و رویدادهای Failover اینجا زنده نمایش داده می‌شوند.",
       chatPh: "ارسال پیام به تیم (مثلاً @coordinator اول تست‌های Auth را اولویت بده)...",
       sendBtn: "ارسال",
-      wsLive: "آنلاین",
+      wsLive: "آنلاین · WS",
+      wsLiveSse: "آنلاین · SSE",
+      wsLiveSync: "آنلاین · Sync",
       wsOffline: "آفلاین",
       wsAuth: "نیاز به توکن",
       wsInvalid: "توکن نامعتبر",
       wsReconnecting: "اتصال مجدد...",
       repoReady: "آینه Git: فعال",
       repoOff: "آینه Git: غیرفعال",
-      statusSleeping: "خواب • ۰ توکن",
+      statusSleeping: "خواب · ۰ توکن",
       statusWorking: "در حال کار",
       statusExhausted: "اتمام سهمیه",
       transportBundle: "بسته تک‌مرحله‌ای",
@@ -173,11 +234,62 @@
       contextSaveBtn: "افزودن / به‌روزرسانی", deleteBtn: "حذف",
       updatedByLabel: "توسط", noMatchingAgents: "ایجنت مطابق این فیلترها نیست.",
       waveProgress: "انجام‌شده", inspectBtn: "مشاهده",
+      viewOverview: "نمای کلی", swarmTopologySub: "توپولوژی زنده‌ی ایجنت‌ها",
+      teamworkSummarySub: "هدف، موج‌ها و خط تحویل کار",
+      roleCoordinator: "هماهنگ‌کننده", roleCoder: "کدنویس‌ها", roleVerifier: "بازرس‌ها",
+      twGoal: "هدف", twTasksByStatus: "تسک‌ها بر اساس وضعیت", twBundles: "بسته‌ها",
+      twMessages: "پیام‌های بورد", twContext: "ورودی‌های تخته‌ی مشترک",
+      studioComposerPh: "از @coordinator بپرسید یا /swarm، /teamwork، /goal، /task، /policy بنویسید...",
+      runCmdBtn: "اجرا", syncNowPill: "همگام‌سازی فوری",
+      paletteTitle: "پالت فرمان سریع", palettePh: "پرش به نما، ایجنت، سیاست یا فرمان...",
+      newTaskBtn: "+ تسک جدید", newTaskTitle: "ساخت تسک جدید",
+      taskTitlePh: "عنوان تسک", taskDescPh: "دستورالعمل پیاده‌سازی و نیازمندی‌ها...",
+      taskKindLabel: "نوع", taskDiffLabel: "سطح سختی", taskWaveLabel: "موج",
+      taskProviderLabel: "ارائه‌دهنده ترجیحی", providerAuto: "خودکار (طبق سیاست)",
+      taskPathsPh: "مسیرهای فایل (با کاما جدا شود)",
+      taskTestPh: "دستور تست (اختیاری)",
+      taskCriteriaPh: "معیارهای پذیرش (اختیاری)", createTaskBtn: "افزودن به صف",
+      taskInspectorLabel: "بازرس تسک",
+      filterMsgAll: "همه", filterMsgChat: "گفتگو", filterMsgHandoff: "تحویل کار",
+      filterMsgQuestion: "سوال‌ها", filterMsgSystem: "سیستم",
+      toastSynced: "اتصال همگام‌سازی شد", toastGoalSent: "هدف ثبت شد",
+      toastTaskQueued: "تسک در صف ثبت شد", toastTaskUpdated: "تسک به‌روزرسانی شد",
+      toastPolicySet: "سیاست توزیع تغییر کرد", toastSwapped: "نقش‌ها تغییر کرد",
+      toastNoGoal: "ابتدا یک هدف فعال ثبت کنید",
     },
   };
 
   const $ = (id) => document.getElementById(id);
-  const t = (key) => (I18N[lang] && I18N[lang][key]) || I18N.en[key] || key;
+  const t = (key) => {
+    const base = (I18N[lang] && I18N[lang][key]) || I18N.en[key];
+    if (base !== undefined) return base;
+    if (Studio && Studio.I18N_STUDIO) {
+      return (Studio.I18N_STUDIO[lang] && Studio.I18N_STUDIO[lang][key])
+        || Studio.I18N_STUDIO.en[key]
+        || key;
+    }
+    return key;
+  };
+
+  function notify(message, kind = "info") {
+    if (Studio && typeof Studio.showToast === "function") {
+      Studio.showToast(message, kind);
+    }
+  }
+
+  function applyTheme(nextTheme) {
+    theme = ["dark", "light", "auto"].includes(nextTheme) ? nextTheme : "auto";
+    try { localStorage.setItem(THEME_KEY, theme); } catch (_) {}
+    if (theme === "auto") {
+      document.documentElement.removeAttribute("data-theme");
+    } else {
+      document.documentElement.setAttribute("data-theme", theme);
+    }
+    const btn = $("btn-theme");
+    if (btn) {
+      btn.textContent = theme === "light" ? "☀" : (theme === "dark" ? "☾" : "◐");
+    }
+  }
 
   function applyLanguage(newLang) {
     lang = newLang === "fa" ? "fa" : "en";
@@ -208,18 +320,112 @@
   }
 
   function highlightMentions(text) {
+    if (Studio && typeof Studio.renderMarkdownLite === "function") {
+      return Studio.renderMarkdownLite(text, escapeHtml);
+    }
     return escapeHtml(text).replace(
       /@([a-zA-Z0-9][a-zA-Z0-9._-]*)/g,
       '<span class="mention">@$1</span>'
     );
   }
 
+  function updateLatencyBadge() {
+    const el = $("composer-latency");
+    if (!el) return;
+    if (lastLatencyMs != null) {
+      el.textContent = `${fallbackActive ? fallbackMode.toUpperCase() : "WS"} · ${lastLatencyMs}ms`;
+    } else {
+      el.textContent = "";
+    }
+  }
+
   function setWsStatus(online, labelKey) {
+    // When proxy-proof SSE or delta HTTP fallback is live, never degrade the
+    // calm green status chip back to a noisy "Reconnecting..." label while WS
+    // probes quietly in the background.
+    if (!online && labelKey === "wsReconnecting" && fallbackActive && (fallbackMode === "sse" || fallbackMode === "poll")) {
+      online = true;
+      labelKey = fallbackMode === "sse" ? "wsLiveSse" : "wsLiveSync";
+    }
     lastWsOnline = online;
     lastWsKey = labelKey || (online ? "wsLive" : "wsOffline");
     const el = $("ws-status");
-    el.textContent = t(lastWsKey);
-    el.className = "status-chip " + (online ? "status-online" : "status-offline");
+    if (!el) return;
+    const suffix = online && lastLatencyMs != null ? ` · ${lastLatencyMs}ms` : "";
+    el.textContent = t(lastWsKey) + suffix;
+    const cls = online
+      ? "status-online"
+      : (lastWsKey === "wsReconnecting" ? "status-syncing" : "status-offline");
+    el.className = "status-chip " + cls;
+    updateLatencyBadge();
+  }
+
+  // ---- Views: Overview / SWARM / TEAMWORK (same live state, calmer focus) ----
+  function setView(view) {
+    currentView = ["overview", "swarm", "teamwork"].includes(view) ? view : "overview";
+    document.body.dataset.view = currentView;
+    try { localStorage.setItem("cloud_swarm_view", currentView); } catch (_) {}
+    document.querySelectorAll(".view-tab").forEach((btn) => {
+      const active = btn.dataset.viewTarget === currentView;
+      btn.classList.toggle("active", active);
+      btn.setAttribute("aria-selected", active ? "true" : "false");
+    });
+  }
+
+  function setBoardMode(mode) {
+    boardMode = mode === "kanban" ? "kanban" : "waves";
+    try { localStorage.setItem(BOARD_MODE_KEY, boardMode); } catch (_) {}
+    document.querySelectorAll("[data-board-mode]").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.boardMode === boardMode);
+    });
+    const wavesEl = $("tasks-container");
+    const kanbanEl = $("kanban-container");
+    if (wavesEl) wavesEl.classList.toggle("hidden", boardMode === "kanban");
+    if (kanbanEl) kanbanEl.classList.toggle("hidden", boardMode !== "kanban");
+    if (currentState) renderState(currentState);
+  }
+
+  function renderSwarmTopology(nodes) {
+    const el = $("swarm-topology");
+    if (!el) return;
+    const columns = [
+      ["coordinator", t("roleCoordinator")],
+      ["coder", t("roleCoder")],
+      ["verifier", t("roleVerifier")],
+    ];
+    el.innerHTML = columns.map(([role, label]) => {
+      const members = nodes.filter((n) => n.role === role);
+      const cards = members.length ? members.map((n) => `
+        <div class="topo-node${role === "coordinator" ? " topo-coordinator" : ""}${n.status === "offline" ? " topo-offline" : ""}">
+          <span class="topo-node-id mono">${escapeHtml(n.id)}</span>
+          <span class="topo-node-meta">${escapeHtml(n.provider)}/${escapeHtml(n.tier)} · ${escapeHtml(formatStatusLabel(n.status))}</span>
+          <span class="topo-node-meta mono">${escapeHtml(t("slots"))} ${n.active_slots}/${n.max_slots} · ${escapeHtml(t("lastSeenLabel"))} ${escapeHtml(relativeAge(n.last_seen))}</span>
+        </div>`).join("") : `<div class="empty-state">—</div>`;
+      return `<div class="topo-col"><h3 class="topo-col-title">${escapeHtml(label)} <span class="mono">(${members.length})</span></h3>${cards}</div>`;
+    }).join("");
+  }
+
+  function renderTeamworkSummary(state, activeGoal) {
+    const el = $("teamwork-summary");
+    if (!el) return;
+    const tasks = state.tasks || [];
+    const byStatus = {};
+    tasks.forEach((task) => { byStatus[task.status] = (byStatus[task.status] || 0) + 1; });
+    const statusChips = ["pending", "assigned", "in_progress", "review", "done", "failed"]
+      .map((st) => `<span class="tag status-${st}">${escapeHtml(st)}: <span class="mono">${byStatus[st] || 0}</span></span>`).join("");
+    const waves = [...new Set(tasks.map((task) => task.wave))].sort((a, b) => a - b);
+    el.innerHTML = `
+      <div class="tw-card"><span class="metric-label">${escapeHtml(t("twGoal"))}</span>
+        <span class="tw-value">${activeGoal ? escapeHtml(activeGoal.title) : escapeHtml(t("noGoal"))}</span>
+        <span class="muted mono">${activeGoal ? `${escapeHtml(t("wavePrefix"))} ${activeGoal.current_wave}` : ""}${waves.length ? ` · ${escapeHtml(t("wavePrefix"))} ${waves.map((w) => escapeHtml(String(w))).join(", ")}` : ""}</span></div>
+      <div class="tw-card"><span class="metric-label">${escapeHtml(t("twTasksByStatus"))}</span>
+        <div class="node-tags">${statusChips}</div></div>
+      <div class="tw-card"><span class="metric-label">${escapeHtml(t("twBundles"))}</span>
+        <span class="tw-value mono">${(state.bundles || []).length}</span></div>
+      <div class="tw-card"><span class="metric-label">${escapeHtml(t("twMessages"))}</span>
+        <span class="tw-value mono">${(state.messages || []).length}</span></div>
+      <div class="tw-card"><span class="metric-label">${escapeHtml(t("twContext"))}</span>
+        <span class="tw-value mono">${contextEntries.length}</span></div>`;
   }
 
   function showAuthModal(msg) {
@@ -254,7 +460,9 @@
     });
     if (res.status === 401) {
       showAuthModal(t("authErr"));
-      throw new Error("Unauthorized");
+      const err = new Error("Unauthorized (401)");
+      err.status = 401;
+      throw err;
     }
     if (!res.ok) {
       const txt = await res.text();
@@ -297,8 +505,171 @@
     return true;
   }
 
+  function openAddAgentPreset(preset) {
+    if (preset) {
+      if (preset.provider && $("aa-provider")) $("aa-provider").value = preset.provider;
+      if (preset.role && $("aa-role")) $("aa-role").value = preset.role;
+      if (preset.tier && $("aa-tier")) $("aa-tier").value = preset.tier;
+    }
+    $("add-agent-modal").classList.remove("hidden");
+  }
+
+  function openNewTaskModal() {
+    const activeGoal = ((currentState && currentState.goals) || []).find((g) => g.status === "active")
+      || ((currentState && currentState.goals) || [])[0];
+    const hint = $("nt-goal-hint");
+    if (hint) {
+      hint.textContent = activeGoal
+        ? `${t("twGoal")}: ${activeGoal.title} (${t("wavePrefix")} ${activeGoal.current_wave})`
+        : t("toastNoGoal");
+    }
+    if (activeGoal && $("nt-wave")) {
+      $("nt-wave").value = String(Math.max(1, activeGoal.current_wave || 1));
+    }
+    $("new-task-modal").classList.remove("hidden");
+    if ($("nt-title")) $("nt-title").focus();
+  }
+
+  function closeTaskDrawer() {
+    activeDrawerTaskId = null;
+    const bd = $("task-drawer-backdrop");
+    if (bd) bd.classList.add("hidden");
+  }
+
+  function openTaskDrawer(taskId) {
+    if (!currentState || !Studio) return;
+    const task = (currentState.tasks || []).find((item) => item.id === taskId);
+    if (!task) return;
+    activeDrawerTaskId = task.id;
+    const bundles = currentState.bundles || [];
+    const linked = bundles.find((b) => (b.task_ids || []).includes(task.id) || (b.branch_name && b.branch_name === task.branch_name));
+    const enriched = linked ? { ...task, bundle_id: linked.id } : task;
+    Studio.renderTaskDrawer($("task-drawer-body"), enriched, currentState, {
+      t,
+      escapeHtml,
+      onOpenBundle: (bid) => {
+        closeTaskDrawer();
+        if (linked) openBundle(linked.id);
+        else if (bid && String(bid).startsWith("bundle-")) openBundle(bid);
+        else notify(t("emptyBundles"), "info");
+      },
+      onTaskAction: async (action, targetTask) => {
+        try {
+          if (action === "cancel") {
+            if (!confirm(`${t("confirmCancelTask")} ${targetTask.id}?`)) return;
+            await api("DELETE", `/api/tasks/${encodeURIComponent(targetTask.id)}`);
+            closeTaskDrawer();
+          } else {
+            const statusMap = { approve: "done", review: "review", requeue: "pending" };
+            const nextStatus = statusMap[action];
+            if (!nextStatus) return;
+            await api("PATCH", `/api/tasks/${encodeURIComponent(targetTask.id)}`, { status: nextStatus });
+          }
+          notify(t("toastTaskUpdated"), "ok");
+        } catch (err) {
+          notify(err.message, "error");
+        }
+      },
+    });
+    const bd = $("task-drawer-backdrop");
+    if (bd) bd.classList.remove("hidden");
+  }
+
+  function renderStudioEnhancements(state) {
+    if (!Studio) return;
+    const nodes = state.nodes || [];
+
+    // Interactive SWARM Studio (SVG topology + inspector + presets + telemetry)
+    const studioRoot = $("swarm-studio-root");
+    if (studioRoot) {
+      Studio.renderSwarmStudio(studioRoot, state, {
+        t,
+        escapeHtml,
+        selectedNodeId: selectedSwarmNodeId,
+        policy: state.routing_policy,
+        onSelectNode: (nodeId) => {
+          selectedSwarmNodeId = nodeId;
+          if (currentState) renderStudioEnhancements(currentState);
+        },
+        onPolicyChange: async (policy) => {
+          try {
+            await api("PATCH", "/api/policy", { routing_policy: policy });
+            notify(t("toastPolicySet"), "ok");
+          } catch (err) {
+            notify(err.message, "error");
+          }
+        },
+        onOpenAddAgent: (preset) => openAddAgentPreset(preset),
+        onMentionAgent: (nodeId) => {
+          setView("teamwork");
+          const input = $("chat-input");
+          if (input) {
+            input.value = `@${nodeId} ` + input.value;
+            input.focus();
+          }
+        },
+        onDrainNode: async (nodeId) => {
+          try {
+            await api("POST", `/api/nodes/${encodeURIComponent(nodeId)}/drain`, {});
+            notify(`${t("drainBtn")}: ${nodeId}`, "ok");
+          } catch (err) {
+            notify(err.message, "error");
+          }
+        },
+        onRemoveNode: async (nodeId) => {
+          if (!confirm(`${t("confirmRemove")} ${nodeId}?`)) return;
+          try {
+            await api("DELETE", `/api/nodes/${encodeURIComponent(nodeId)}`);
+            selectedSwarmNodeId = null;
+          } catch (err) {
+            notify(err.message, "error");
+          }
+        },
+        onRoleChange: async (nodeId, newRole) => {
+          try {
+            await api("POST", "/api/roles/swap", { node_a: nodeId, new_role: newRole });
+            notify(t("toastSwapped"), "ok");
+          } catch (err) {
+            notify(err.message, "error");
+          }
+        },
+      });
+    }
+
+    // Kanban board host
+    const kanbanHost = $("kanban-container");
+    if (kanbanHost && boardMode === "kanban") {
+      Studio.renderTeamworkKanban(kanbanHost, state, {
+        t,
+        escapeHtml,
+        onInspectTask: (taskId) => openTaskDrawer(taskId),
+        onNewTask: () => openNewTaskModal(),
+      });
+    }
+
+    // Quick @mentions bar above Teamwork chat composer
+    const mentionBar = $("quick-mentions-bar");
+    if (mentionBar) {
+      Studio.renderQuickMentions(mentionBar, nodes, (snippet) => {
+        const input = $("chat-input");
+        if (!input) return;
+        input.value = (input.value ? input.value + " " : "") + snippet;
+        input.focus();
+      });
+    }
+
+    // Keep open task drawer fresh
+    if (activeDrawerTaskId && $("task-drawer-backdrop") && !$("task-drawer-backdrop").classList.contains("hidden")) {
+      openTaskDrawer(activeDrawerTaskId);
+    }
+  }
+
   function renderState(state) {
     currentState = state;
+    if (Array.isArray(state.context)) {
+      contextEntries = state.context;
+      renderContext();
+    }
     const nodes = state.nodes || [];
     const tasks = state.tasks || [];
     const goals = state.goals || [];
@@ -320,6 +691,9 @@
     $("m-bundles").textContent = String(bundles.length);
     $("repo-indicator").textContent = state.repo_configured ? t("repoReady") : t("repoOff");
     $("roster-count").textContent = `${nodes.length} ${t("nodesUnit")}`;
+    renderSwarmTopology(nodes);
+    renderTeamworkSummary(state, activeGoal);
+    renderStudioEnhancements(state);
 
     const rosterEl = $("roster-list");
     rosterEl.classList.toggle("compact-grid", compactGrid);
@@ -374,20 +748,21 @@
         sel.addEventListener("change", async (e) => {
           try {
             await api("POST", "/api/roles/swap", { node_a: e.target.dataset.node, new_role: e.target.value });
-          } catch (err) { console.error(err); }
+            notify(t("toastSwapped"), "ok");
+          } catch (err) { notify(err.message, "error"); }
         });
       });
       rosterEl.querySelectorAll(".drain-btn").forEach((btn) => {
         btn.addEventListener("click", async () => {
           try { await api("POST", `/api/nodes/${encodeURIComponent(btn.dataset.node)}/drain`, {}); }
-          catch (err) { alert(err.message); }
+          catch (err) { notify(err.message, "error"); }
         });
       });
       rosterEl.querySelectorAll(".remove-btn").forEach((btn) => {
         btn.addEventListener("click", async () => {
           if (!confirm(`${t("confirmRemove")} ${btn.dataset.node}?`)) return;
           try { await api("DELETE", `/api/nodes/${encodeURIComponent(btn.dataset.node)}`); }
-          catch (err) { alert(err.message); }
+          catch (err) { notify(err.message, "error"); }
         });
       });
     }
@@ -416,6 +791,7 @@
       tasksEl.innerHTML = waves.map((wave) => {
         const waveAll = tasks.filter((task) => task.wave === wave);
         const waveDone = waveAll.filter((task) => task.status === "done").length;
+        const pct = Math.round((waveDone / Math.max(1, waveAll.length)) * 100);
         const cards = filtered.filter((task) => task.wave === wave).map((task) => {
           const paths = (task.owned_paths || []).length ? task.owned_paths.join(", ") : t("unrestricted");
           const bundle = bundles.find((b) => b.branch_name && b.branch_name === task.branch_name)
@@ -428,7 +804,7 @@
           const cancel = task.status !== "done"
             ? `<button type="button" class="btn btn-ghost btn-small cancel-task-btn" data-task="${escapeHtml(task.id)}">${escapeHtml(t("cancelBtn"))}</button>` : "";
           return `
-            <article class="task-card">
+            <article class="task-card clickable" data-open-task="${escapeHtml(task.id)}">
               <div class="task-head">
                 <span class="task-title">${escapeHtml(task.title)}</span>
                 <span class="tag mono">W${task.wave}</span>
@@ -451,15 +827,22 @@
             <span class="wave-title">${escapeHtml(t("wavePrefix"))} ${wave}</span>
             <span class="meta-tag mono">${waveDone}/${waveAll.length} ${escapeHtml(t("waveProgress"))}</span>
           </div>
+          <div class="wave-progress-bar"><div class="wave-progress-fill" style="width:${pct}%"></div></div>
           <div class="wave-cards">${cards}</div>
         </section>`;
       }).join("");
 
+      tasksEl.querySelectorAll("[data-open-task]").forEach((card) => {
+        card.addEventListener("click", (e) => {
+          if (e.target.closest("button")) return;
+          openTaskDrawer(card.dataset.openTask);
+        });
+      });
       tasksEl.querySelectorAll(".cancel-task-btn").forEach((btn) => {
         btn.addEventListener("click", async () => {
           if (!confirm(`${t("confirmCancelTask")} ${btn.dataset.task}?`)) return;
           try { await api("DELETE", `/api/tasks/${encodeURIComponent(btn.dataset.task)}`); }
-          catch (err) { alert(err.message); }
+          catch (err) { notify(err.message, "error"); }
         });
       });
       tasksEl.querySelectorAll(".branch-btn").forEach((btn) => {
@@ -487,11 +870,14 @@
     }
 
     const feedEl = $("messages-feed");
-    if (!messages.length) {
+    const visibleMessages = msgFilter === "all"
+      ? messages
+      : messages.filter((m) => m.kind === msgFilter);
+    if (!visibleMessages.length) {
       feedEl.innerHTML = `<div class="empty-state">${escapeHtml(t("emptyMessages"))}</div>`;
     } else {
       const wasAtBottom = feedEl.scrollHeight - feedEl.scrollTop - feedEl.clientHeight < 60;
-      feedEl.innerHTML = messages
+      feedEl.innerHTML = visibleMessages
         .map((m) => {
           const time = (m.created_at || "").slice(11, 19);
           return `
@@ -510,51 +896,224 @@
     }
   }
 
-  function connectWebSocket() {
-    if (reconnectTimer) clearTimeout(reconnectTimer);
-    if (ws) {
-      try { ws.close(); } catch (_) {}
-      ws = null;
+  function ensureLiveFallback() {
+    if (liveFallback || !window.SwarmLiveFallback) return liveFallback;
+    liveFallback = window.SwarmLiveFallback.create({
+      getToken: () => token,
+      api,
+      onState: (state, meta) => {
+        if (meta && meta.latencyMs != null) lastLatencyMs = meta.latencyMs;
+        if (state) renderState(state);
+      },
+      onModeChange: (info) => {
+        fallbackActive = Boolean(info && info.active);
+        fallbackMode = (info && info.mode) || "ws";
+        if (info && info.latencyMs != null) lastLatencyMs = info.latencyMs;
+        if (fallbackActive && (fallbackMode === "sse" || fallbackMode === "poll")) {
+          if (retryCountdownTimer) { clearInterval(retryCountdownTimer); retryCountdownTimer = null; }
+          setWsStatus(true, info.labelKey || (fallbackMode === "sse" ? "wsLiveSse" : "wsLiveSync"));
+        } else if (fallbackActive && fallbackMode === "offline") {
+          setWsStatus(false, "wsOffline");
+        }
+      },
+      onAuthError: () => {
+        wsAuthFailed = true;
+        setWsStatus(false, "wsInvalid");
+        showAuthModal(t("authErr"));
+      },
+    });
+    return liveFallback;
+  }
+
+  function clearWsTimers() {
+    if (heartbeatTimer) { clearInterval(heartbeatTimer); heartbeatTimer = null; }
+    if (watchdogTimer) { clearTimeout(watchdogTimer); watchdogTimer = null; }
+    if (connectTimer) { clearTimeout(connectTimer); connectTimer = null; }
+    if (retryCountdownTimer) { clearInterval(retryCountdownTimer); retryCountdownTimer = null; }
+  }
+
+  // Detach handlers before closing so an intentional close can never fire
+  // onclose/onerror and schedule a duplicate reconnect.
+  function discardSocket(socket) {
+    if (!socket) return;
+    socket.onopen = null;
+    socket.onmessage = null;
+    socket.onclose = null;
+    socket.onerror = null;
+    try { socket.close(); } catch (_) {}
+  }
+
+  // Fast first retry (~500ms), then exponential backoff with +/-20% jitter,
+  // capped at WS_MAX_RETRY_MS. Exactly one reconnect timer at a time.
+  function scheduleReconnect() {
+    if (wsAuthFailed || reconnectTimer) return;
+    const base = WS_FIRST_RETRY_MS * Math.pow(2, reconnectAttempt);
+    const jittered = base * (0.8 + Math.random() * 0.4);
+    const delay = Math.min(WS_MAX_RETRY_MS, Math.round(jittered));
+    reconnectAttempt += 1;
+    // Engage proxy-proof SSE -> delta HTTP fallback after the first failed retry
+    // so the UI stays live and responsive even when WebSockets are blocked.
+    if (reconnectAttempt >= 2) {
+      const fb = ensureLiveFallback();
+      if (fb) fb.activate();
     }
+    startRetryCountdown(delay);
+    reconnectTimer = setTimeout(() => {
+      reconnectTimer = null;
+      connectWebSocket(true);
+    }, delay);
+  }
+
+  // Calm status: only show a countdown for longer waits, never flicker.
+  function startRetryCountdown(delayMs) {
+    if (retryCountdownTimer) { clearInterval(retryCountdownTimer); retryCountdownTimer = null; }
+    if (delayMs < 2000) return;
+    const deadline = Date.now() + delayMs;
+    const tick = () => {
+      if (lastWsKey !== "wsReconnecting") return;
+      const remain = Math.max(0, Math.ceil((deadline - Date.now()) / 1000));
+      $("ws-status").textContent = `${t("wsReconnecting")} ${remain}s`;
+    };
+    tick();
+    retryCountdownTimer = setInterval(tick, 250);
+  }
+
+  function connectWebSocket(isRetry = false) {
+    if (!isRetry) wsAuthFailed = false;
+    if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
+    clearWsTimers();
+    // Bump the generation first: every handler of the previous socket is
+    // now stale and will be ignored even if it fires after we replace it.
+    const generation = ++wsGeneration;
+    discardSocket(ws);
+    ws = null;
     if (!token) {
       setWsStatus(false, "wsAuth");
       showAuthModal();
       return;
     }
+    if (wsAuthFailed) return;
 
     const proto = location.protocol === "https:" ? "wss:" : "ws:";
     const url = `${proto}//${location.host}/ws?token=${encodeURIComponent(token)}`;
-    ws = new WebSocket(url);
+    const socket = new WebSocket(url);
+    ws = socket;
+    const isCurrent = () => generation === wsGeneration && ws === socket;
 
-    ws.onopen = () => {
-      setWsStatus(true, "wsLive");
-      hideAuthModal();
+    // A socket stuck in CONNECTING (dead network, hung proxy) must not
+    // leave the dashboard in "reconnecting" forever.
+    connectTimer = setTimeout(() => {
+      connectTimer = null;
+      if (!isCurrent() || socket.readyState === WebSocket.OPEN) return;
+      discardSocket(socket);
+      ws = null;
+      const fb = ensureLiveFallback();
+      if (fb) fb.activate();
+      setWsStatus(false, "wsReconnecting");
+      scheduleReconnect();
+    }, WS_CONNECT_TIMEOUT_MS);
+
+    // Dead-connection watchdog: any inbound frame (state, pong) re-arms it.
+    // If nothing arrives within the window the socket is a zombie, so force
+    // it closed and reconnect instead of showing a stale "live" status.
+    const armWatchdog = () => {
+      if (watchdogTimer) clearTimeout(watchdogTimer);
+      watchdogTimer = setTimeout(() => {
+        watchdogTimer = null;
+        if (!isCurrent()) return;
+        discardSocket(socket);
+        ws = null;
+        clearWsTimers();
+        setWsStatus(false, "wsReconnecting");
+        scheduleReconnect();
+      }, WS_WATCHDOG_MS);
     };
 
-    ws.onmessage = (evt) => {
+    socket.onopen = () => {
+      if (!isCurrent()) return;
+      if (connectTimer) { clearTimeout(connectTimer); connectTimer = null; }
+      reconnectAttempt = 0;
+      if (liveFallback) liveFallback.deactivate();
+      fallbackActive = false;
+      fallbackMode = "ws";
+      setWsStatus(true, "wsLive");
+      hideAuthModal();
+      armWatchdog();
+      if (heartbeatTimer) clearInterval(heartbeatTimer);
+      heartbeatTimer = setInterval(() => {
+        if (!isCurrent() || socket.readyState !== WebSocket.OPEN) return;
+        lastPingSentAt = Date.now();
+        try { socket.send("ping"); } catch (_) { discardSocket(socket); }
+      }, WS_HEARTBEAT_MS);
+    };
+
+    socket.onmessage = (evt) => {
+      if (!isCurrent()) return;
+      reconnectAttempt = 0;
+      armWatchdog();
       try {
         const msg = JSON.parse(evt.data);
+        if (msg.type === "ping") {
+          try { socket.send("pong"); } catch (_) {}
+          return;
+        }
+        if (msg.type === "pong") {
+          if (lastPingSentAt > 0) {
+            lastLatencyMs = Math.max(1, Date.now() - lastPingSentAt);
+            setWsStatus(true, "wsLive");
+          }
+          return;
+        }
         if (msg.state) renderState(msg.state);
       } catch (err) {
         console.error("WS parse error", err);
       }
     };
 
-    ws.onclose = (evt) => {
+    socket.onclose = (evt) => {
+      if (!isCurrent()) return;
+      ws = null;
+      clearWsTimers();
       if (evt.code === 4401) {
+        // Bad token: stop retrying entirely until the user reconnects
+        // manually through the auth form.
+        wsAuthFailed = true;
+        if (liveFallback) liveFallback.deactivate();
         setWsStatus(false, "wsInvalid");
         showAuthModal(t("authErr"));
         return;
       }
       setWsStatus(false, "wsReconnecting");
-      reconnectTimer = setTimeout(connectWebSocket, 3000);
+      scheduleReconnect();
     };
 
-    ws.onerror = () => {
-      setWsStatus(false, "wsOffline");
+    socket.onerror = () => {
+      if (!isCurrent()) return;
+      // Do not flap the status to "offline" on a transient error: the
+      // browser always follows with onclose, which owns status + retry.
+      // Closing here just makes that close (and the fast retry) happen now.
+      try { socket.close(); } catch (_) {}
     };
   }
 
+  // Recover instantly when the network returns or the tab becomes visible
+  // again instead of waiting out the backoff timer.
+  function reconnectNowIfNeeded() {
+    if (wsAuthFailed || !token) return;
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      lastPingSentAt = Date.now();
+      try { ws.send("ping"); } catch (_) {}
+      return;
+    }
+    reconnectAttempt = 0;
+    connectWebSocket(true);
+    const fb = ensureLiveFallback();
+    if (fb) fb.syncNow(false);
+  }
+  window.addEventListener("online", reconnectNowIfNeeded);
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") reconnectNowIfNeeded();
+  });
 
   async function openBundle(bundleId) {
     if (!bundleId) return;
@@ -599,7 +1158,7 @@
         try {
           await api("DELETE", `/api/context/${encodeURIComponent(btn.dataset.key)}`);
           await loadContext();
-        } catch (err) { alert(err.message); }
+        } catch (err) { notify(err.message, "error"); }
       });
     });
   }
@@ -636,6 +1195,171 @@
     ].join("\n");
   }
 
+  async function executeStudioCommand(rawText) {
+    if (!Studio || typeof Studio.parseSlashCommand !== "function") {
+      await api("POST", "/api/messages", { sender_id: "user", kind: "chat", content: rawText });
+      return;
+    }
+    const parsed = Studio.parseSlashCommand(rawText, currentView);
+    if (parsed.kind === "noop") {
+      if (parsed.reason === "help") openPalette("/");
+      return;
+    }
+    if (parsed.kind === "view") {
+      setView(parsed.view);
+      return;
+    }
+    if (parsed.kind === "reconnect") {
+      reconnectNowIfNeeded();
+      notify(t("toastSynced"), "ok");
+      return;
+    }
+    if (parsed.kind === "policy") {
+      await api("PATCH", "/api/policy", { routing_policy: parsed.policy });
+      notify(t("toastPolicySet"), "ok");
+      return;
+    }
+    if (parsed.kind === "swap") {
+      await api("POST", "/api/roles/swap", { node_a: parsed.node_a, node_b: parsed.node_b });
+      notify(t("toastSwapped"), "ok");
+      return;
+    }
+    if (parsed.kind === "goal") {
+      await api("POST", "/api/goals", {
+        title: parsed.title,
+        description: parsed.description || parsed.title,
+        repo_url: null,
+      });
+      notify(t("toastGoalSent"), "ok");
+      return;
+    }
+    if (parsed.kind === "task") {
+      const activeGoal = ((currentState && currentState.goals) || []).find((g) => g.status === "active")
+        || ((currentState && currentState.goals) || [])[0];
+      if (!activeGoal) {
+        notify(t("toastNoGoal"), "warn");
+        return;
+      }
+      await api("POST", "/api/tasks", {
+        goal_id: activeGoal.id,
+        created_by: "user",
+        tasks: [{
+          title: parsed.title,
+          description: parsed.description || parsed.title,
+          owned_paths: parsed.owned_paths || [],
+          wave: Math.max(1, activeGoal.current_wave || 1),
+          kind: "feature",
+          difficulty: "medium",
+        }],
+      });
+      notify(t("toastTaskQueued"), "ok");
+      return;
+    }
+    if (parsed.kind === "message") {
+      if (parsed.view === "swarm" || parsed.view === "teamwork") setView(parsed.view);
+      await api("POST", "/api/messages", { sender_id: "user", kind: "chat", content: parsed.text });
+    }
+  }
+
+  function updateComposerAutocomplete() {
+    const input = $("studio-composer-input");
+    const pop = $("composer-autocomplete");
+    if (!input || !pop || !Studio) return;
+    const val = input.value;
+    let items = [];
+    if (val.startsWith("/") && !val.includes(" ")) {
+      items = Studio.getSlashSuggestions(val).map((s) => ({
+        insert: s.cmd + " ",
+        label: s.usage,
+        desc: t(s.descKey),
+      }));
+    } else {
+      const m = val.match(/@([a-zA-Z0-9._-]*)$/);
+      if (m) {
+        const prefix = val.slice(0, m.index);
+        items = Studio.getMentionSuggestions(m[1], (currentState && currentState.nodes) || []).map((tag) => ({
+          insert: prefix + tag + " ",
+          label: tag,
+          desc: "",
+        }));
+      }
+    }
+    if (!items.length) {
+      pop.classList.add("hidden");
+      pop.innerHTML = "";
+      return;
+    }
+    pop.innerHTML = items.map((item, idx) => `
+      <button type="button" class="ac-item" data-ac-idx="${idx}">
+        <span class="mono">${escapeHtml(item.label)}</span>
+        <span class="muted">${escapeHtml(item.desc)}</span>
+      </button>`).join("");
+    pop.classList.remove("hidden");
+    pop.querySelectorAll(".ac-item").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const chosen = items[Number(btn.dataset.acIdx)];
+        if (chosen) {
+          input.value = chosen.insert;
+          input.focus();
+          pop.classList.add("hidden");
+        }
+      });
+    });
+  }
+
+  function openPalette(initialQuery = "") {
+    const modal = $("palette-modal");
+    const input = $("palette-input");
+    if (!modal || !input) return;
+    modal.classList.remove("hidden");
+    input.value = initialQuery;
+    renderPaletteItems(initialQuery);
+    input.focus();
+  }
+
+  function closePalette() {
+    const modal = $("palette-modal");
+    if (modal) modal.classList.add("hidden");
+  }
+
+  function renderPaletteItems(query) {
+    const box = $("palette-results");
+    if (!box || !Studio) return;
+    Studio.renderCommandPalette(box, query, currentState, {
+      t,
+      escapeHtml,
+      onSwitchMode: (mode) => { setView(mode); closePalette(); },
+      onSelectNode: (nodeId) => {
+        selectedSwarmNodeId = nodeId;
+        setView("swarm");
+        if (currentState) renderStudioEnhancements(currentState);
+        closePalette();
+      },
+      onPolicyChange: async (policy) => {
+        closePalette();
+        try {
+          await api("PATCH", "/api/policy", { routing_policy: policy });
+          notify(t("toastPolicySet"), "ok");
+        } catch (err) { notify(err.message, "error"); }
+      },
+      onReconnect: () => {
+        closePalette();
+        reconnectNowIfNeeded();
+        notify(t("toastSynced"), "ok");
+      },
+      onOpenAddAgent: (preset) => { closePalette(); openAddAgentPreset(preset); },
+      onSlashCommand: (cmd) => {
+        closePalette();
+        const input = $("studio-composer-input");
+        if (input) {
+          input.value = cmd + " ";
+          input.focus();
+          updateComposerAutocomplete();
+        }
+      },
+    });
+  }
+
   // Event Listeners
   $("auth-form").addEventListener("submit", async (e) => {
     e.preventDefault();
@@ -654,14 +1378,97 @@
 
   $("btn-token").addEventListener("click", () => showAuthModal());
 
+  $("ws-status").addEventListener("click", async () => {
+    if (!token) { showAuthModal(); return; }
+    reconnectNowIfNeeded();
+    const fb = ensureLiveFallback();
+    if (fb) {
+      const r = await fb.syncNow(true);
+      if (r && r.ok) {
+        lastLatencyMs = r.latencyMs;
+        setWsStatus(true, fallbackActive ? (fallbackMode === "sse" ? "wsLiveSse" : "wsLiveSync") : "wsLive");
+        notify(t("toastSynced"), "ok");
+      }
+    }
+  });
+
+  if ($("btn-theme")) {
+    $("btn-theme").addEventListener("click", () => {
+      const order = ["dark", "light", "auto"];
+      const next = order[(order.indexOf(theme) + 1) % order.length];
+      applyTheme(next);
+    });
+  }
+
+  if ($("btn-palette")) $("btn-palette").addEventListener("click", () => openPalette(""));
+  if ($("btn-close-palette")) $("btn-close-palette").addEventListener("click", closePalette);
+  if ($("palette-input")) {
+    $("palette-input").addEventListener("input", (e) => renderPaletteItems(e.target.value));
+  }
+  if ($("palette-modal")) {
+    $("palette-modal").addEventListener("click", (e) => { if (e.target === $("palette-modal")) closePalette(); });
+  }
+
+  document.addEventListener("keydown", (e) => {
+    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+      e.preventDefault();
+      openPalette("");
+    } else if (e.key === "Escape") {
+      closePalette();
+      closeTaskDrawer();
+      if ($("new-task-modal")) $("new-task-modal").classList.add("hidden");
+    }
+  });
+
+  if ($("studio-composer-input")) {
+    $("studio-composer-input").addEventListener("input", updateComposerAutocomplete);
+  }
+  if ($("studio-composer-form")) {
+    $("studio-composer-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const input = $("studio-composer-input");
+      const raw = input.value.trim();
+      if (!raw) return;
+      try {
+        await executeStudioCommand(raw);
+        input.value = "";
+        if ($("composer-autocomplete")) $("composer-autocomplete").classList.add("hidden");
+      } catch (err) {
+        notify(err.message, "error");
+      }
+    });
+  }
+
+  document.querySelectorAll("[data-composer-insert]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const input = $("studio-composer-input");
+      if (!input) return;
+      input.value = btn.dataset.composerInsert;
+      input.focus();
+      updateComposerAutocomplete();
+    });
+  });
+
+  document.querySelectorAll('[data-composer-action="reconnect"]').forEach((btn) => {
+    btn.addEventListener("click", () => {
+      reconnectNowIfNeeded();
+      notify(t("toastSynced"), "ok");
+    });
+  });
+
   document.querySelectorAll(".policy-btn[data-policy]").forEach((btn) => {
     btn.addEventListener("click", async () => {
       try {
         await api("PATCH", "/api/policy", { routing_policy: btn.dataset.policy });
+        notify(t("toastPolicySet"), "ok");
       } catch (err) {
-        console.error(err);
+        notify(err.message, "error");
       }
     });
+  });
+
+  document.querySelectorAll("[data-board-mode]").forEach((btn) => {
+    btn.addEventListener("click", () => setBoardMode(btn.dataset.boardMode));
   });
 
   document.querySelectorAll("[data-lang]").forEach((btn) => {
@@ -678,10 +1485,55 @@
       await api("POST", "/api/goals", { title, description, repo_url });
       $("goal-title").value = "";
       $("goal-desc").value = "";
+      notify(t("toastGoalSent"), "ok");
     } catch (err) {
-      alert("Failed to launch goal: " + err.message);
+      notify("Failed to launch goal: " + err.message, "error");
     }
   });
+
+  if ($("btn-new-task")) $("btn-new-task").addEventListener("click", openNewTaskModal);
+  if ($("btn-new-task-top")) $("btn-new-task-top").addEventListener("click", openNewTaskModal);
+  if ($("btn-close-new-task")) {
+    $("btn-close-new-task").addEventListener("click", () => $("new-task-modal").classList.add("hidden"));
+  }
+  if ($("new-task-form")) {
+    $("new-task-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const activeGoal = ((currentState && currentState.goals) || []).find((g) => g.status === "active")
+        || ((currentState && currentState.goals) || [])[0];
+      if (!activeGoal) { notify(t("toastNoGoal"), "warn"); return; }
+      const owned = $("nt-paths").value.split(",").map((s) => s.trim()).filter(Boolean);
+      const item = {
+        title: $("nt-title").value.trim(),
+        description: $("nt-desc").value.trim(),
+        kind: $("nt-kind").value,
+        difficulty: $("nt-diff").value,
+        wave: Math.max(0, parseInt($("nt-wave").value, 10) || 1),
+        owned_paths: owned,
+      };
+      const prov = $("nt-provider").value.trim();
+      if (prov) item.preferred_provider = prov;
+      const testCmd = $("nt-test").value.trim();
+      if (testCmd) item.test_command = testCmd;
+      const crit = $("nt-criteria").value.trim();
+      if (crit) item.acceptance_criteria = crit;
+      try {
+        await api("POST", "/api/tasks", { goal_id: activeGoal.id, created_by: "user", tasks: [item] });
+        $("new-task-form").reset();
+        $("new-task-modal").classList.add("hidden");
+        notify(t("toastTaskQueued"), "ok");
+      } catch (err) {
+        notify(err.message, "error");
+      }
+    });
+  }
+
+  if ($("btn-close-task-drawer")) $("btn-close-task-drawer").addEventListener("click", closeTaskDrawer);
+  if ($("task-drawer-backdrop")) {
+    $("task-drawer-backdrop").addEventListener("click", (e) => {
+      if (e.target === $("task-drawer-backdrop")) closeTaskDrawer();
+    });
+  }
 
   $("btn-swap").addEventListener("click", async () => {
     const node_a = $("swap-a").value;
@@ -689,8 +1541,9 @@
     if (!node_a || !node_b || node_a === node_b) return;
     try {
       await api("POST", "/api/roles/swap", { node_a, node_b });
+      notify(t("toastSwapped"), "ok");
     } catch (err) {
-      alert("Swap failed: " + err.message);
+      notify("Swap failed: " + err.message, "error");
     }
   });
 
@@ -699,21 +1552,32 @@
     const content = $("chat-input").value.trim();
     if (!content) return;
     try {
-      await api("POST", "/api/messages", { sender_id: "user", kind: "chat", content });
+      if (content.startsWith("/")) {
+        await executeStudioCommand(content);
+      } else {
+        await api("POST", "/api/messages", { sender_id: "user", kind: "chat", content });
+      }
       $("chat-input").value = "";
     } catch (err) {
-      alert("Failed to send message: " + err.message);
+      notify("Failed to send message: " + err.message, "error");
     }
   });
 
-  document.querySelectorAll(".filter-btn").forEach((btn) => {
+  document.querySelectorAll(".filter-btn[data-filter]").forEach((btn) => {
     btn.addEventListener("click", () => {
       taskFilter = btn.dataset.filter;
-      document.querySelectorAll(".filter-btn").forEach((b) => b.classList.toggle("active", b === btn));
+      document.querySelectorAll(".filter-btn[data-filter]").forEach((b) => b.classList.toggle("active", b === btn));
       if (currentState) renderState(currentState);
     });
   });
 
+  document.querySelectorAll("[data-msg-filter]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      msgFilter = btn.dataset.msgFilter;
+      document.querySelectorAll("[data-msg-filter]").forEach((b) => b.classList.toggle("active", b === btn));
+      if (currentState) renderState(currentState);
+    });
+  });
 
   // Roster filters (scalable to 100+ nodes)
   $("roster-search").addEventListener("input", (e) => {
@@ -739,7 +1603,7 @@
   });
 
   // Add Agent generator
-  $("btn-add-agent").addEventListener("click", () => $("add-agent-modal").classList.remove("hidden"));
+  $("btn-add-agent").addEventListener("click", () => openAddAgentPreset(null));
   $("btn-close-add-agent").addEventListener("click", () => $("add-agent-modal").classList.add("hidden"));
   $("btn-close-bundle").addEventListener("click", () => $("bundle-modal").classList.add("hidden"));
   $("add-agent-form").addEventListener("submit", async (e) => {
@@ -772,6 +1636,7 @@
       document.execCommand("copy");
     }
     $("aa-status").textContent = t("copiedMsg");
+    notify(t("copiedMsg"), "ok");
   });
 
   // Shared blackboard
@@ -787,14 +1652,27 @@
       $("context-key").value = "";
       $("context-value").value = "";
       await loadContext();
-    } catch (err) { alert(err.message); }
+      notify(t("toastSaved"), "ok");
+    } catch (err) { notify(err.message, "error"); }
+  });
+
+  document.querySelectorAll(".view-tab").forEach((btn) => {
+    btn.addEventListener("click", () => setView(btn.dataset.viewTarget));
   });
 
   // Boot
+  applyTheme(theme);
+  setView(localStorage.getItem("cloud_swarm_view") || "overview");
+  setBoardMode(boardMode);
   applyLanguage(lang);
   if (!token) {
     showAuthModal();
   } else {
+    const fb = ensureLiveFallback();
+    if (fb) {
+      fb.fetchInitialState().catch(() => {});
+    }
+    loadContext();
     connectWebSocket();
   }
 })();
