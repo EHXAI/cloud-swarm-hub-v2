@@ -135,6 +135,17 @@
         <label class="field-label"><span data-i18n="agentIdLabel">Agent ID (auto = unlimited)</span>
           <input id="aa-agent-id" type="text" value="auto" />
         </label>
+        <label class="field-label"><span data-i18n="modelLabel">Model</span>
+          <select id="aa-model">
+            <option value="" selected>—</option>
+            <option value="neon">neon</option>
+            <option value="hydrogen">hydrogen</option>
+            <option value="muse">muse</option>
+          </select>
+        </label>
+        <label class="field-label"><span data-i18n="verifierScoreLabel">Verifier Score</span>
+          <input id="aa-score" type="number" min="1" max="20" placeholder="1–20" />
+        </label>
         <button type="submit" class="btn btn-primary" data-i18n="generatePromptBtn">Generate Prompt</button>
       </form>
       <label class="field-label" for="aa-prompt" data-i18n="joinPromptLabel">Join Prompt</label>
@@ -191,6 +202,7 @@
       <button type="button" class="view-tab active" role="tab" aria-selected="true" data-view-target="overview" data-i18n="viewOverview">Overview</button>
       <button type="button" class="view-tab" role="tab" aria-selected="false" data-view-target="swarm">SWARM</button>
       <button type="button" class="view-tab" role="tab" aria-selected="false" data-view-target="teamwork">TEAMWORK</button>
+      <button type="button" class="view-tab" role="tab" aria-selected="false" data-view-target="high_precision" data-i18n="viewHighPrecision">High Precision</button>
     </nav>
 
     <div class="topbar-controls">
@@ -222,13 +234,12 @@
           <svg class="composer-spark" viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
             <path d="M12 2L14.6 9.4L22 12L14.6 14.6L12 22L9.4 14.6L2 12L9.4 9.4Z" fill="currentColor"/>
           </svg>
-          <input id="studio-composer-input" type="text" autocomplete="off" data-i18n-placeholder="studioComposerPh" placeholder="Ask @coordinator, or type /swarm, /teamwork, /goal, /task, /policy..." />
+          <input id="studio-composer-input" type="text" autocomplete="off" data-i18n-placeholder="studioComposerPh" placeholder="Ask @coordinator, or type /mode, /goal, /task, /policy, /swap..." />
           <button type="submit" class="btn btn-primary composer-send" data-i18n="runCmdBtn">Run</button>
         </div>
         <div id="composer-autocomplete" class="autocomplete-popover hidden" role="listbox"></div>
         <div class="composer-chips">
-          <button type="button" class="composer-pill" dir="ltr" data-composer-insert="/swarm ">SWARM</button>
-          <button type="button" class="composer-pill" dir="ltr" data-composer-insert="/teamwork ">TEAMWORK</button>
+          <button type="button" class="composer-pill" dir="ltr" data-composer-insert="/mode ">/mode</button>
           <button type="button" class="composer-pill" dir="ltr" data-composer-insert="/goal ">/goal</button>
           <button type="button" class="composer-pill" dir="ltr" data-composer-insert="/task ">/task</button>
           <button type="button" class="composer-pill" dir="ltr" data-composer-insert="/policy ">/policy</button>
@@ -238,6 +249,8 @@
         </div>
       </form>
     </section>
+
+    <section id="mode-engine-banner" class="mode-engine-banner" aria-live="polite"></section>
 
     <!-- Summary Telemetry Strip -->
     <section class="metrics-strip" aria-label="Swarm Summary">
@@ -278,8 +291,12 @@
           <button type="button" id="btn-new-task-top" class="btn btn-primary btn-small" data-i18n="newTaskBtn">+ New Task</button>
         </div>
       </div>
+      <div id="teamwork-pipeline-root" class="pipeline-stage"></div>
       <div id="teamwork-summary" class="teamwork-summary"></div>
     </section>
+
+    <!-- High Precision («دقت زیاد») Studio: Parallel Weighted Multi-Verifier Quorum -->
+    <section id="high-precision-panel" class="panel view-panel" aria-labelledby="hp-heading"><div class="panel-head"><h2 id="hp-heading" data-i18n="viewHighPrecision">High Precision</h2><span class="meta-tag" data-i18n="hpSubtitle">Parallel weighted multi-verifier quorum</span></div><div id="high-precision-root" class="hp-studio-root"></div></section>
 
     <!-- Primary Grid -->
     <div class="workspace-grid">
@@ -425,6 +442,7 @@
 
   <script src="/static/sse_fallback.js"></script>
   <script src="/static/gemini_studio.js"></script>
+  <script src="/static/pipeline_studio.js"></script>
   <script src="/static/app.js"></script>
 </body>
 </html>

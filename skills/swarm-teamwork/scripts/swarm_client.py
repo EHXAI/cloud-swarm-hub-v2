@@ -210,6 +210,8 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--max-slots", type=int, default=1)
     r.add_argument("--capabilities", default=None, help="Comma-separated capability list")
     r.add_argument("--tags", default=None, help="Comma-separated tag list")
+    r.add_argument("--model", default=None, help="Model name (e.g. neon, hydrogen, muse)")
+    r.add_argument("--verifier-score", type=int, default=None, help="Weighted verifier score 1..20")
 
     n = sub.add_parser("next")
     n.add_argument("--agent", required=True)
@@ -238,6 +240,11 @@ def build_parser() -> argparse.ArgumentParser:
     tu.add_argument("--branch", default=None)
     tu.add_argument("--summary", default=None)
     tu.add_argument("--feedback", default=None)
+    tu.add_argument("--required-score", type=int, default=None)
+    tu.add_argument("--min-passes", type=int, default=None)
+    tu.add_argument("--tie-break", default=None, choices=["done", "failed"])
+    tu.add_argument("--coordinator", default=None)
+    tu.add_argument("--criteria", default=None)
 
     sb = sub.add_parser("submit-bundle")
     sb.add_argument("--file", default=None, help="JSON file (reads stdin if omitted)")
@@ -298,6 +305,27 @@ def build_parser() -> argparse.ArgumentParser:
     cancel.add_argument("--id", required=True)
 
     sub.add_parser("metrics")
+
+    mode_p = sub.add_parser("mode")
+    mode_p.add_argument("--set", required=True, choices=["swarm", "teamwork", "high_precision"])
+
+    nu = sub.add_parser("node-update")
+    nu.add_argument("--agent", required=True)
+    nu.add_argument("--model", default=None)
+    nu.add_argument("--verifier-score", type=int, default=None)
+    nu.add_argument("--role", default=None, choices=["coordinator", "coder", "verifier"])
+    nu.add_argument("--tier", default=None, choices=["high", "medium", "fast"])
+    nu.add_argument("--max-slots", type=int, default=None)
+
+    tv = sub.add_parser("task-verify")
+    tv.add_argument("--id", required=True)
+    tv.add_argument("--verifier", required=True)
+    tv.add_argument("--verdict", required=True, choices=["approve", "approve_with_nits", "reject"])
+    tv.add_argument("--notes", default=None)
+    tv.add_argument("--severity", default=None, choices=["none", "nit", "blocker"])
+    tv.add_argument("--tests-passed", default=None, choices=["true", "false"])
+    tv.add_argument("--syntax-ok", default=None, choices=["true", "false"])
+    tv.add_argument("--checklist-json", default=None)
 
     return p
 
@@ -373,6 +401,10 @@ def main(argv: list[str] | None = None) -> int:
             gate.extend(["--capabilities", args.capabilities])
         if args.tags:
             gate.extend(["--tags", args.tags])
+        if args.model is not None:
+            gate.extend(["--model", args.model])
+        if args.verifier_score is not None:
+            gate.extend(["--verifier-score", str(args.verifier_score)])
         body = {
             "id": args.id,
             "name": args.name,
@@ -384,6 +416,10 @@ def main(argv: list[str] | None = None) -> int:
             "capabilities": _split_csv(args.capabilities),
             "tags": _split_csv(args.tags),
         }
+        if args.model is not None:
+            body["model_name"] = args.model
+        if args.verifier_score is not None:
+            body["verifier_score"] = args.verifier_score
         res = client.invoke(gate, "POST", "/api/nodes/register", body)
     elif cmd == "next":
         gate = ["next", "--agent", args.agent, "--mode", args.mode]
@@ -435,6 +471,21 @@ def main(argv: list[str] | None = None) -> int:
         if args.feedback:
             gate.extend(["--feedback", args.feedback])
             body["feedback"] = args.feedback
+        if args.required_score is not None:
+            gate.extend(["--required-score", str(args.required_score)])
+            body["required_verify_score"] = args.required_score
+        if args.min_passes is not None:
+            gate.extend(["--min-passes", str(args.min_passes)])
+            body["min_verify_passes"] = args.min_passes
+        if args.tie_break is not None:
+            gate.extend(["--tie-break", args.tie_break])
+            body["tie_break_verdict"] = args.tie_break
+        if args.coordinator is not None:
+            gate.extend(["--coordinator", args.coordinator])
+            body["coordinator_id"] = args.coordinator
+        if args.criteria is not None:
+            gate.extend(["--criteria", args.criteria])
+            body["acceptance_criteria"] = args.criteria
         res = client.invoke(gate, "PATCH", f"/api/tasks/{urllib.parse.quote(args.id)}", body)
     elif cmd == "submit-bundle":
         raw = open(args.file, encoding="utf-8").read() if args.file else sys.stdin.read()
@@ -518,6 +569,58 @@ def main(argv: list[str] | None = None) -> int:
         )
     elif cmd == "metrics":
         res = client.invoke(["metrics"], "GET", "/api/metrics")
+    elif cmd == "mode":
+        res = client.invoke(
+            ["mode", "--set", args.set],
+            "PATCH", "/api/collaboration-mode",
+            {"collaboration_mode": args.set},
+        )
+    elif cmd == "node-update":
+        gate = ["node-update", "--agent", args.agent]
+        body = {}
+        if args.model is not None:
+            gate.extend(["--model", args.model])
+            body["model_name"] = args.model
+        if args.verifier_score is not None:
+            gate.extend(["--verifier-score", str(args.verifier_score)])
+            body["verifier_score"] = args.verifier_score
+        if args.role is not None:
+            gate.extend(["--role", args.role])
+            body["role"] = args.role
+        if args.tier is not None:
+            gate.extend(["--tier", args.tier])
+            body["tier"] = args.tier
+        if args.max_slots is not None:
+            gate.extend(["--max-slots", str(args.max_slots)])
+            body["max_slots"] = args.max_slots
+        res = client.invoke(
+            gate, "PATCH", f"/api/nodes/{urllib.parse.quote(args.agent)}", body
+        )
+    elif cmd == "task-verify":
+        gate = ["task-verify", "--id", args.id, "--verifier", args.verifier,
+                "--verdict", args.verdict]
+        body = {"verifier_id": args.verifier, "verdict": args.verdict}
+        if args.notes is not None:
+            gate.extend(["--notes", args.notes])
+            body["notes"] = args.notes
+        if args.severity is not None:
+            gate.extend(["--severity", args.severity])
+            body["severity"] = args.severity
+        if args.tests_passed is not None:
+            gate.extend(["--tests-passed", args.tests_passed])
+            body["tests_passed"] = args.tests_passed == "true"
+        if args.syntax_ok is not None:
+            gate.extend(["--syntax-ok", args.syntax_ok])
+            body["syntax_ok"] = args.syntax_ok == "true"
+        if args.checklist_json is not None:
+            checklist = json.loads(args.checklist_json)
+            if not isinstance(checklist, dict):
+                raise ValueError("--checklist-json must be a JSON object.")
+            gate.extend(["--checklist-json", args.checklist_json])
+            body["checklist"] = checklist
+        res = client.invoke(
+            gate, "POST", f"/api/tasks/{urllib.parse.quote(args.id)}/verify", body
+        )
     else:
         raise ValueError(f"Unsupported command: {cmd}")
 

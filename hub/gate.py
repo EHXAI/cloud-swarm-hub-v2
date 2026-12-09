@@ -52,6 +52,10 @@ ALLOWED_COMMANDS = frozenset(
         "context-delete",
         "task-cancel",
         "metrics",
+        # Collaboration modes + weighted quorum commands.
+        "mode",
+        "node-update",
+        "task-verify",
     }
 )
 
@@ -145,6 +149,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_reg.add_argument("--max-slots", type=int, default=1)
     p_reg.add_argument("--capabilities", default=None, help="Comma-separated capability list")
     p_reg.add_argument("--tags", default=None, help="Comma-separated tag list")
+    p_reg.add_argument("--model", default=None, help="Model name (e.g. neon, hydrogen, muse)")
+    p_reg.add_argument("--verifier-score", type=int, default=None, help="Weighted verifier score 1..20")
 
     p_hb = sub.add_parser("heartbeat")
     p_hb.add_argument("--agent", required=True)
@@ -180,6 +186,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_tupd.add_argument("--branch", default=None)
     p_tupd.add_argument("--summary", default=None)
     p_tupd.add_argument("--feedback", default=None)
+    p_tupd.add_argument("--required-score", type=int, default=None)
+    p_tupd.add_argument("--min-passes", type=int, default=None)
+    p_tupd.add_argument("--tie-break", default=None, choices=["done", "failed"])
+    p_tupd.add_argument("--coordinator", default=None)
+    p_tupd.add_argument("--criteria", default=None)
 
     sub.add_parser("submit-bundle")  # Reads BundleSubmissionRequest JSON from stdin
 
@@ -235,6 +246,27 @@ def build_parser() -> argparse.ArgumentParser:
     p_cancel.add_argument("--id", required=True)
 
     sub.add_parser("metrics")
+
+    p_mode = sub.add_parser("mode")
+    p_mode.add_argument("--set", required=True, choices=["swarm", "teamwork", "high_precision"])
+
+    p_node_upd = sub.add_parser("node-update")
+    p_node_upd.add_argument("--agent", required=True)
+    p_node_upd.add_argument("--model", default=None)
+    p_node_upd.add_argument("--verifier-score", type=int, default=None)
+    p_node_upd.add_argument("--role", default=None, choices=["coordinator", "coder", "verifier"])
+    p_node_upd.add_argument("--tier", default=None, choices=["high", "medium", "fast"])
+    p_node_upd.add_argument("--max-slots", type=int, default=None)
+
+    p_verify = sub.add_parser("task-verify")
+    p_verify.add_argument("--id", required=True)
+    p_verify.add_argument("--verifier", required=True)
+    p_verify.add_argument("--verdict", required=True, choices=["approve", "approve_with_nits", "reject"])
+    p_verify.add_argument("--notes", default=None)
+    p_verify.add_argument("--severity", default=None, choices=["none", "nit", "blocker"])
+    p_verify.add_argument("--tests-passed", default=None, choices=["true", "false"])
+    p_verify.add_argument("--syntax-ok", default=None, choices=["true", "false"])
+    p_verify.add_argument("--checklist-json", default=None)
 
     return parser
 
@@ -297,6 +329,12 @@ def execute_gate(
             "capabilities": _split_csv(args.capabilities),
             "tags": _split_csv(args.tags),
         }
+        # Only include model/score when explicitly provided so the legacy
+        # register payload stays byte-identical for existing clients/tests.
+        if args.model is not None:
+            payload["model_name"] = args.model
+        if args.verifier_score is not None:
+            payload["verifier_score"] = args.verifier_score
         return requester("POST", "/api/nodes/register", payload)
 
     if cmd == "heartbeat":
@@ -361,6 +399,16 @@ def execute_gate(
             payload["result_summary"] = args.summary
         if args.feedback is not None:
             payload["feedback"] = args.feedback
+        if args.required_score is not None:
+            payload["required_verify_score"] = args.required_score
+        if args.min_passes is not None:
+            payload["min_verify_passes"] = args.min_passes
+        if args.tie_break is not None:
+            payload["tie_break_verdict"] = args.tie_break
+        if args.coordinator is not None:
+            payload["coordinator_id"] = args.coordinator
+        if args.criteria is not None:
+            payload["acceptance_criteria"] = args.criteria
         return requester("PATCH", f"/api/tasks/{urllib.parse.quote(args.id)}", payload)
 
     if cmd == "submit-bundle":
@@ -446,6 +494,46 @@ def execute_gate(
 
     if cmd == "metrics":
         return requester("GET", "/api/metrics")
+
+    if cmd == "mode":
+        return requester(
+            "PATCH", "/api/collaboration-mode", {"collaboration_mode": args.set}
+        )
+
+    if cmd == "node-update":
+        payload = {}
+        if args.model is not None:
+            payload["model_name"] = args.model
+        if args.verifier_score is not None:
+            payload["verifier_score"] = args.verifier_score
+        if args.role is not None:
+            payload["role"] = args.role
+        if args.tier is not None:
+            payload["tier"] = args.tier
+        if args.max_slots is not None:
+            payload["max_slots"] = args.max_slots
+        return requester(
+            "PATCH", f"/api/nodes/{urllib.parse.quote(args.agent)}", payload
+        )
+
+    if cmd == "task-verify":
+        payload = {"verifier_id": args.verifier, "verdict": args.verdict}
+        if args.notes is not None:
+            payload["notes"] = args.notes
+        if args.severity is not None:
+            payload["severity"] = args.severity
+        if args.tests_passed is not None:
+            payload["tests_passed"] = args.tests_passed == "true"
+        if args.syntax_ok is not None:
+            payload["syntax_ok"] = args.syntax_ok == "true"
+        if args.checklist_json is not None:
+            checklist = json.loads(args.checklist_json)
+            if not isinstance(checklist, dict):
+                raise ValueError("--checklist-json must be a JSON object.")
+            payload["checklist"] = checklist
+        return requester(
+            "POST", f"/api/tasks/{urllib.parse.quote(args.id)}/verify", payload
+        )
 
     raise PermissionError(f"Unhandled command: {cmd}")
 

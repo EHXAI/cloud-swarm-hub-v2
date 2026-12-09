@@ -38,7 +38,7 @@ def test_dashboard_serves_all_modular_scripts_in_default_and_stealth_modes(tmp_p
     res = client.get("/")
     assert res.status_code == 200
     html = res.text
-    for asset in ("/static/styles.css", "/static/sse_fallback.js", "/static/gemini_studio.js", "/static/app.js"):
+    for asset in ("/static/styles.css", "/static/sse_fallback.js", "/static/gemini_studio.js", "/static/pipeline_studio.js", "/static/app.js"):
         assert asset in html
         r = client.get(asset)
         assert r.status_code == 200 and len(r.text) > 100
@@ -48,7 +48,7 @@ def test_dashboard_serves_all_modular_scripts_in_default_and_stealth_modes(tmp_p
     sres = stealth.get("/secret-studio-xyz")
     assert sres.status_code == 200
     shtml = sres.text
-    for asset in ("styles.css", "sse_fallback.js", "gemini_studio.js", "app.js"):
+    for asset in ("styles.css", "sse_fallback.js", "gemini_studio.js", "pipeline_studio.js", "app.js"):
         assert f"/secret-studio-xyz/static/{asset}" in shtml
         assert f'"/static/{asset}"' not in shtml
         r = stealth.get(f"/secret-studio-xyz/static/{asset}")
@@ -79,6 +79,12 @@ def test_dashboard_contains_gemini_composer_kanban_palette_and_drawer(tmp_path: 
         "quick-mentions-bar",
         "msg-filters",
         "toast-stack",
+        "mode-engine-banner",
+        "teamwork-pipeline-root",
+        "high-precision-panel",
+        "high-precision-root",
+        "aa-model",
+        "aa-score",
     ):
         assert f'id="{elem_id}"' in html, f"missing #{elem_id}"
 
@@ -132,3 +138,38 @@ def test_gzip_compresses_dashboard_and_bypasses_sse(tmp_path: Path) -> None:
     assert sse.status_code == 200
     assert sse.headers.get("content-encoding") is None
     assert "text/event-stream" in sse.headers["content-type"]
+
+
+def test_collaboration_mode_patch_updates_state_and_sse(tmp_path: Path) -> None:
+    client = _make_client(tmp_path)
+    html = client.get("/").text
+    for elem_id in (
+        "mode-engine-banner",
+        "teamwork-pipeline-root",
+        "high-precision-panel",
+        "high-precision-root",
+    ):
+        assert f'id="{elem_id}"' in html, f"missing #{elem_id}"
+    assert 'data-view-target="high_precision"' in html
+
+    res = client.patch(
+        "/api/collaboration-mode",
+        headers=HEADERS,
+        json={"collaboration_mode": "high_precision"},
+    )
+    assert res.status_code == 200, res.text
+    assert res.json()["collaboration_mode"] == "high_precision"
+    assert "swarm_sizing" in res.json()
+
+    state = client.get("/api/state", headers=HEADERS).json()
+    assert state["collaboration_mode"] == "high_precision"
+    assert state["swarm_sizing"]["collaboration_mode"] == "high_precision"
+    assert client.get("/health").json()["collaboration_mode"] == "high_precision"
+
+    sse_res = client.get(f"/api/events?token={TOKEN}&once=1")
+    assert sse_res.status_code == 200
+    lines = [line for line in sse_res.text.splitlines() if line.startswith("data: ")]
+    assert len(lines) == 1
+    payload = json.loads(lines[0][6:])
+    assert payload["state"]["collaboration_mode"] == "high_precision"
+    assert "swarm_sizing" in payload["state"]

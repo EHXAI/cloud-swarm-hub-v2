@@ -19,6 +19,7 @@ from hub.models import (
     BundleDetailRecord,
     BundleFile,
     BundleRecord,
+    CollaborationMode,
     ContextEntryRecord,
     GoalRecord,
     NodeRecord,
@@ -27,10 +28,17 @@ from hub.models import (
     RoleType,
     RoutingPolicy,
     SwarmMetrics,
+    SwarmSizingRecord,
     TaskCreateItem,
     TaskRecord,
+    TaskVerificationRecord,
+    TaskVerifyRequest,
+    TierType,
     TransportMode,
+    compute_default_verifier_score,
+    compute_default_verify_targets,
 )
+from hub.quorum import compute_swarm_sizing, evaluate_verification_round
 
 MENTION_RE = re.compile(r"@([a-zA-Z0-9][a-zA-Z0-9._-]*)")
 
@@ -152,6 +160,8 @@ CREATE TABLE IF NOT EXISTS nodes (
     max_slots INTEGER NOT NULL,
     capabilities_json TEXT NOT NULL,
     tags_json TEXT NOT NULL DEFAULT '[]',
+    model_name TEXT,
+    verifier_score INTEGER NOT NULL DEFAULT 5,
     tasks_completed INTEGER NOT NULL DEFAULT 0,
     tasks_failed INTEGER NOT NULL DEFAULT 0,
     last_error TEXT,
@@ -195,6 +205,15 @@ CREATE TABLE IF NOT EXISTS tasks (
     assigned_to TEXT,
     reviewer_id TEXT,
     review_lease_expires_at TEXT,
+    required_verify_score INTEGER NOT NULL DEFAULT 2,
+    current_verify_score INTEGER NOT NULL DEFAULT 0,
+    min_verify_passes INTEGER NOT NULL DEFAULT 1,
+    completed_verify_passes INTEGER NOT NULL DEFAULT 0,
+    review_round INTEGER NOT NULL DEFAULT 1,
+    coder_reject_cycles INTEGER NOT NULL DEFAULT 0,
+    coordinator_interventions INTEGER NOT NULL DEFAULT 0,
+    resolution_mode TEXT NOT NULL DEFAULT 'normal',
+    vote_summary_json TEXT,
     branch_name TEXT,
     result_summary TEXT,
     feedback TEXT,
@@ -203,6 +222,25 @@ CREATE TABLE IF NOT EXISTS tasks (
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     FOREIGN KEY(goal_id) REFERENCES goals(id)
+);
+
+CREATE TABLE IF NOT EXISTS task_verifications (
+    id TEXT PRIMARY KEY,
+    task_id TEXT NOT NULL,
+    review_round INTEGER NOT NULL,
+    verifier_id TEXT NOT NULL,
+    verifier_score INTEGER NOT NULL,
+    verdict TEXT NOT NULL,
+    severity TEXT NOT NULL DEFAULT 'none',
+    checklist_json TEXT NOT NULL DEFAULT '{}',
+    notes TEXT,
+    tests_passed INTEGER,
+    syntax_ok INTEGER,
+    lease_expires_at TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE(task_id, review_round, verifier_id),
+    FOREIGN KEY(task_id) REFERENCES tasks(id) ON DELETE CASCADE
 );
 
 CREATE TABLE IF NOT EXISTS bundles (
@@ -253,6 +291,8 @@ CREATE TABLE IF NOT EXISTS deliveries (
 CREATE INDEX IF NOT EXISTS idx_tasks_goal_status ON tasks(goal_id, status);
 CREATE INDEX IF NOT EXISTS idx_tasks_assigned ON tasks(assigned_to, status);
 CREATE INDEX IF NOT EXISTS idx_messages_seq ON messages(seq);
+CREATE INDEX IF NOT EXISTS idx_task_verifications_task_round ON task_verifications(task_id, review_round);
+CREATE INDEX IF NOT EXISTS idx_task_verifications_verifier ON task_verifications(verifier_id, verdict);
 """
 
 NODE_MIGRATION_COLUMNS: list[tuple[str, str]] = [
@@ -261,6 +301,8 @@ NODE_MIGRATION_COLUMNS: list[tuple[str, str]] = [
     ("tasks_failed", "INTEGER NOT NULL DEFAULT 0"),
     ("last_error", "TEXT"),
     ("unacked_delivery_id", "TEXT"),
+    ("model_name", "TEXT"),
+    ("verifier_score", "INTEGER NOT NULL DEFAULT 5"),
 ]
 
 TASK_MIGRATION_COLUMNS: list[tuple[str, str]] = [
@@ -272,6 +314,15 @@ TASK_MIGRATION_COLUMNS: list[tuple[str, str]] = [
     ("max_retries", "INTEGER NOT NULL DEFAULT 3"),
     ("reviewer_id", "TEXT"),
     ("review_lease_expires_at", "TEXT"),
+    ("required_verify_score", "INTEGER NOT NULL DEFAULT 2"),
+    ("current_verify_score", "INTEGER NOT NULL DEFAULT 0"),
+    ("min_verify_passes", "INTEGER NOT NULL DEFAULT 1"),
+    ("completed_verify_passes", "INTEGER NOT NULL DEFAULT 0"),
+    ("review_round", "INTEGER NOT NULL DEFAULT 1"),
+    ("coder_reject_cycles", "INTEGER NOT NULL DEFAULT 0"),
+    ("coordinator_interventions", "INTEGER NOT NULL DEFAULT 0"),
+    ("resolution_mode", "TEXT NOT NULL DEFAULT 'normal'"),
+    ("vote_summary_json", "TEXT"),
 ]
 
 
@@ -332,6 +383,9 @@ class SwarmDB:
                     "INSERT OR IGNORE INTO settings(key, value) VALUES ('routing_policy', ?)",
                     (default_policy,),
                 )
+                conn.execute(
+                    "INSERT OR IGNORE INTO settings(key, value) VALUES ('collaboration_mode', 'swarm')"
+                )
             finally:
                 conn.close()
 
@@ -384,6 +438,38 @@ class SwarmDB:
             )
         return policy
 
+    def get_collaboration_mode(
+        self, conn: sqlite3.Connection | None = None
+    ) -> CollaborationMode:
+        if conn is not None:
+            row = conn.execute(
+                "SELECT value FROM settings WHERE key='collaboration_mode'"
+            ).fetchone()
+            val = row["value"] if row else "swarm"
+            if val not in ("swarm", "teamwork", "high_precision"):
+                val = "swarm"
+            return val  # type: ignore[return-value]
+        with self.read() as rconn:
+            return self.get_collaboration_mode(rconn)
+
+    def set_collaboration_mode(self, mode: CollaborationMode) -> CollaborationMode:
+        if mode not in ("swarm", "teamwork", "high_precision"):
+            raise ValueError(f"Invalid collaboration_mode '{mode}'.")
+        with self.transaction() as conn:
+            conn.execute(
+                "INSERT INTO settings(key, value) VALUES ('collaboration_mode', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (mode,),
+            )
+            self._insert_message(
+                conn,
+                sender_id="hub",
+                recipient_id=None,
+                kind="system",
+                content=f"Collaboration mode switched to '{mode}'.",
+            )
+        return mode
+
     # ---------- Row Mappers ----------
 
     def _count_active_slots(self, conn: sqlite3.Connection, node_id: str) -> int:
@@ -405,6 +491,23 @@ class SwarmDB:
                 exp = r["review_lease_expires_at"]
                 if not exp or parse_iso(exp) >= now_dt:
                     active_ids.add(r["id"])
+        try:
+            vrows = conn.execute(
+                """
+                SELECT tv.task_id AS task_id, tv.lease_expires_at AS lease_expires_at
+                FROM task_verifications tv
+                JOIN tasks t ON t.id = tv.task_id
+                WHERE tv.verifier_id=? AND tv.verdict='leased'
+                  AND tv.review_round = t.review_round AND t.status='review'
+                """,
+                (node_id,),
+            ).fetchall()
+        except sqlite3.OperationalError:
+            vrows = []
+        for r in vrows:
+            exp = r["lease_expires_at"]
+            if not exp or parse_iso(exp) >= now_dt:
+                active_ids.add(r["task_id"])
         return len(active_ids)
 
     def _row_to_node(self, conn: sqlite3.Connection, row: sqlite3.Row) -> NodeRecord:
@@ -422,6 +525,8 @@ class SwarmDB:
             active_slots=self._count_active_slots(conn, row["id"]),
             capabilities=json.loads(row["capabilities_json"]),
             tags=json.loads(tags_raw),
+            model_name=row["model_name"] if "model_name" in keys else None,
+            verifier_score=int(row["verifier_score"]) if "verifier_score" in keys and row["verifier_score"] is not None else 5,
             tasks_completed=int(row["tasks_completed"]) if "tasks_completed" in keys else 0,
             tasks_failed=int(row["tasks_failed"]) if "tasks_failed" in keys else 0,
             last_error=row["last_error"] if "last_error" in keys else None,
@@ -442,7 +547,7 @@ class SwarmDB:
             updated_at=row["updated_at"],
         )
 
-    def _row_to_task(self, row: sqlite3.Row) -> TaskRecord:
+    def _row_to_task(self, row: sqlite3.Row, conn: sqlite3.Connection | None = None) -> TaskRecord:
         keys = row.keys()
         req_caps_raw = (
             row["required_capabilities_json"]
@@ -454,6 +559,16 @@ class SwarmDB:
             if "context_files_json" in keys and row["context_files_json"]
             else "[]"
         )
+        vote_summary: dict[str, Any] | None = None
+        if "vote_summary_json" in keys and row["vote_summary_json"]:
+            try:
+                parsed = json.loads(row["vote_summary_json"])
+                vote_summary = parsed if isinstance(parsed, dict) else None
+            except (ValueError, TypeError):
+                vote_summary = None
+        verifications: list[TaskVerificationRecord] = []
+        if conn is not None:
+            verifications = self._list_task_verifications_conn(conn, row["id"])
         return TaskRecord(
             id=row["id"],
             goal_id=row["goal_id"],
@@ -476,6 +591,16 @@ class SwarmDB:
             assigned_to=row["assigned_to"],
             reviewer_id=row["reviewer_id"] if "reviewer_id" in keys else None,
             review_lease_expires_at=row["review_lease_expires_at"] if "review_lease_expires_at" in keys else None,
+            required_verify_score=int(row["required_verify_score"]) if "required_verify_score" in keys and row["required_verify_score"] is not None else 2,
+            current_verify_score=int(row["current_verify_score"]) if "current_verify_score" in keys and row["current_verify_score"] is not None else 0,
+            min_verify_passes=int(row["min_verify_passes"]) if "min_verify_passes" in keys and row["min_verify_passes"] is not None else 1,
+            completed_verify_passes=int(row["completed_verify_passes"]) if "completed_verify_passes" in keys and row["completed_verify_passes"] is not None else 0,
+            review_round=int(row["review_round"]) if "review_round" in keys and row["review_round"] is not None else 1,
+            coder_reject_cycles=int(row["coder_reject_cycles"]) if "coder_reject_cycles" in keys and row["coder_reject_cycles"] is not None else 0,
+            coordinator_interventions=int(row["coordinator_interventions"]) if "coordinator_interventions" in keys and row["coordinator_interventions"] is not None else 0,
+            resolution_mode=row["resolution_mode"] if "resolution_mode" in keys and row["resolution_mode"] else "normal",
+            vote_summary=vote_summary,
+            verifications=verifications,
             branch_name=row["branch_name"],
             result_summary=row["result_summary"],
             feedback=row["feedback"],
@@ -484,6 +609,96 @@ class SwarmDB:
             created_at=row["created_at"],
             updated_at=row["updated_at"],
         )
+
+    def _row_to_verification(self, row: sqlite3.Row) -> TaskVerificationRecord:
+        keys = row.keys()
+        checklist: dict[str, Any] = {}
+        if "checklist_json" in keys and row["checklist_json"]:
+            try:
+                parsed = json.loads(row["checklist_json"])
+                checklist = parsed if isinstance(parsed, dict) else {}
+            except (ValueError, TypeError):
+                checklist = {}
+        return TaskVerificationRecord(
+            id=row["id"],
+            task_id=row["task_id"],
+            review_round=int(row["review_round"]),
+            verifier_id=row["verifier_id"],
+            verifier_score=int(row["verifier_score"]),
+            verdict=row["verdict"],
+            severity=row["severity"] if "severity" in keys and row["severity"] else "none",
+            checklist=checklist,
+            notes=row["notes"] if "notes" in keys else None,
+            tests_passed=(bool(row["tests_passed"]) if "tests_passed" in keys and row["tests_passed"] is not None else None),
+            syntax_ok=(bool(row["syntax_ok"]) if "syntax_ok" in keys and row["syntax_ok"] is not None else None),
+            lease_expires_at=row["lease_expires_at"] if "lease_expires_at" in keys else None,
+            created_at=row["created_at"],
+            updated_at=row["updated_at"],
+        )
+
+    def _list_task_verifications_conn(
+        self,
+        conn: sqlite3.Connection,
+        task_id: str,
+        review_round: int | None = None,
+    ) -> list[TaskVerificationRecord]:
+        try:
+            if review_round is None:
+                rows = conn.execute(
+                    "SELECT * FROM task_verifications WHERE task_id=? ORDER BY review_round ASC, created_at ASC",
+                    (task_id,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM task_verifications WHERE task_id=? AND review_round=? ORDER BY created_at ASC",
+                    (task_id, review_round),
+                ).fetchall()
+        except sqlite3.OperationalError:
+            return []
+        return [self._row_to_verification(r) for r in rows]
+
+    def list_task_verifications(
+        self,
+        task_id: str,
+        review_round: int | None = None,
+        conn: sqlite3.Connection | None = None,
+    ) -> list[TaskVerificationRecord]:
+        if conn is not None:
+            return self._list_task_verifications_conn(conn, task_id, review_round)
+        with self.read() as rconn:
+            return self._list_task_verifications_conn(rconn, task_id, review_round)
+
+    def _refresh_task_reviewer(
+        self, conn: sqlite3.Connection, task_id: str, now: str
+    ) -> None:
+        """Point legacy tasks.reviewer_id at a remaining leased verifier, or clear it."""
+        row = conn.execute(
+            "SELECT status, review_round FROM tasks WHERE id=?", (task_id,)
+        ).fetchone()
+        if not row:
+            return
+        nxt = None
+        try:
+            nxt = conn.execute(
+                """
+                SELECT verifier_id, lease_expires_at FROM task_verifications
+                WHERE task_id=? AND review_round=? AND verdict='leased'
+                ORDER BY created_at ASC LIMIT 1
+                """,
+                (task_id, int(row["review_round"])),
+            ).fetchone()
+        except sqlite3.OperationalError:
+            nxt = None
+        if nxt and row["status"] == "review":
+            conn.execute(
+                "UPDATE tasks SET reviewer_id=?, review_lease_expires_at=?, updated_at=? WHERE id=?",
+                (nxt["verifier_id"], nxt["lease_expires_at"], now, task_id),
+            )
+        else:
+            conn.execute(
+                "UPDATE tasks SET reviewer_id=NULL, review_lease_expires_at=NULL, updated_at=? WHERE id=?",
+                (now, task_id),
+            )
 
     def _row_to_bundle(self, row: sqlite3.Row) -> BundleRecord:
         return BundleRecord(
@@ -539,11 +754,26 @@ class SwarmDB:
                 "UPDATE tasks SET status='pending', assigned_to=NULL, lease_expires_at=NULL, updated_at=? WHERE id=?",
                 (now, tid),
             )
+        review_ids = [
+            r["task_id"]
+            for r in conn.execute(
+                "SELECT DISTINCT task_id FROM task_verifications WHERE verifier_id=? AND verdict='leased'",
+                (node_id,),
+            ).fetchall()
+        ]
         conn.execute(
-            "UPDATE tasks SET reviewer_id=NULL, review_lease_expires_at=NULL, updated_at=? "
-            "WHERE reviewer_id=? AND status='review'",
-            (now, node_id),
+            "DELETE FROM task_verifications WHERE verifier_id=? AND verdict='leased'",
+            (node_id,),
         )
+        legacy_ids = [
+            r["id"]
+            for r in conn.execute(
+                "SELECT id FROM tasks WHERE reviewer_id=? AND status='review'",
+                (node_id,),
+            ).fetchall()
+        ]
+        for tid in dict.fromkeys([*review_ids, *legacy_ids]):
+            self._refresh_task_reviewer(conn, tid, now)
         return released_ids
 
     def _promote_backup_coordinator(
@@ -650,13 +880,10 @@ class SwarmDB:
 
         for rtid in review_ids:
             conn.execute(
-                """
-                UPDATE tasks
-                SET reviewer_id=NULL, review_lease_expires_at=NULL, updated_at=?
-                WHERE id=? AND status='review' AND reviewer_id=?
-                """,
-                (now, rtid, agent_id),
+                "DELETE FROM task_verifications WHERE task_id=? AND verifier_id=? AND verdict='leased'",
+                (rtid, agent_id),
             )
+            self._refresh_task_reviewer(conn, rtid, now)
 
         conn.execute("UPDATE deliveries SET acked=-1 WHERE id=?", (deliv_id,))
         if node_row and node_row["status"] == "working" and self._count_active_slots(conn, agent_id) == 0:
@@ -693,20 +920,21 @@ class SwarmDB:
         return f"{prefix}-{idx}"
 
     def _choose_auto_role(self, conn: sqlite3.Connection, provider: str, existing_id: str) -> RoleType:
-        if provider == "muse":
-            return "coder"
         rows = conn.execute(
             "SELECT id, role FROM nodes WHERE id != ? AND status NOT IN ('quota_exhausted', 'offline')",
             (existing_id,),
         ).fetchall()
         coord_count = sum(1 for r in rows if r["role"] == "coordinator")
-        if coord_count == 0:
+        if coord_count == 0 and provider != "muse":
             return "coordinator"
         coder_count = sum(1 for r in rows if r["role"] == "coder")
         if coder_count == 0:
             return "coder"
         verifier_count = sum(1 for r in rows if r["role"] == "verifier")
-        needed_verifiers = max(1, coder_count // self.verifier_ratio)
+        if self.get_collaboration_mode(conn) == "high_precision":
+            needed_verifiers = max(2, (coder_count + 1) // 2)
+        else:
+            needed_verifiers = max(1, coder_count // self.verifier_ratio)
         if verifier_count < needed_verifiers:
             return "verifier"
         return "coder"
@@ -734,6 +962,14 @@ class SwarmDB:
             name = req.name or node_id
             caps_json = json.dumps(req.capabilities)
             tags_json = json.dumps(req.tags)
+            existing_model = existing["model_name"] if existing and "model_name" in existing.keys() else None
+            model_name = req.model_name if req.model_name is not None else existing_model
+            if req.verifier_score is not None:
+                verifier_score = int(req.verifier_score)
+            elif existing and req.model_name is None and "verifier_score" in existing.keys() and existing["verifier_score"] is not None:
+                verifier_score = int(existing["verifier_score"])
+            else:
+                verifier_score = compute_default_verifier_score(req.provider, req.tier, model_name)
             if existing:
                 if existing["status"] in ("offline", "quota_exhausted"):
                     self._rollback_agent_unacked_deliveries(conn, node_id, now)
@@ -744,8 +980,8 @@ class SwarmDB:
                     """
                     UPDATE nodes
                     SET name=?, provider=?, tier=?, role=?, transport=?, status='sleeping',
-                        max_slots=?, capabilities_json=?, tags_json=?, last_error=NULL,
-                        last_seen=?, role_changed_unread=?
+                        max_slots=?, capabilities_json=?, tags_json=?, model_name=?, verifier_score=?,
+                        last_error=NULL, last_seen=?, role_changed_unread=?
                     WHERE id=?
                     """,
                     (
@@ -757,6 +993,8 @@ class SwarmDB:
                         max_slots,
                         caps_json,
                         tags_json,
+                        model_name,
+                        verifier_score,
                         now,
                         role_changed,
                         node_id,
@@ -769,9 +1007,9 @@ class SwarmDB:
                     """
                     INSERT INTO nodes(
                         id, name, provider, tier, role, transport, status, max_slots,
-                        capabilities_json, tags_json, last_seen, created_at,
+                        capabilities_json, tags_json, model_name, verifier_score, last_seen, created_at,
                         role_changed_unread, last_read_msg_seq
-                    ) VALUES (?, ?, ?, ?, ?, ?, 'sleeping', ?, ?, ?, ?, ?, 0, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, 'sleeping', ?, ?, ?, ?, ?, ?, ?, 0, ?)
                     """,
                     (
                         node_id,
@@ -783,6 +1021,8 @@ class SwarmDB:
                         max_slots,
                         caps_json,
                         tags_json,
+                        model_name,
+                        verifier_score,
                         now,
                         now,
                         max_seq,
@@ -809,6 +1049,66 @@ class SwarmDB:
             return [self._row_to_node(conn, r) for r in rows]
         with self.read() as rconn:
             return self.list_nodes(rconn)
+
+    def update_node(
+        self,
+        node_id: str,
+        model_name: str | None = None,
+        verifier_score: int | None = None,
+        role: RoleType | None = None,
+        tier: TierType | None = None,
+        max_slots: int | None = None,
+    ) -> NodeRecord | None:
+        if verifier_score is not None and not (1 <= int(verifier_score) <= 20):
+            raise ValueError("verifier_score must be between 1 and 20.")
+        if max_slots is not None and not (1 <= int(max_slots) <= 20):
+            raise ValueError("max_slots must be between 1 and 20.")
+        if role is not None and role not in ("coordinator", "coder", "verifier"):
+            raise ValueError(f"Invalid role '{role}'.")
+        if tier is not None and tier not in ("high", "medium", "fast"):
+            raise ValueError(f"Invalid tier '{tier}'.")
+        now = iso_now()
+        with self.transaction() as conn:
+            row = conn.execute("SELECT * FROM nodes WHERE id=?", (node_id,)).fetchone()
+            if not row:
+                return None
+            new_model = model_name if model_name is not None else row["model_name"]
+            new_tier = tier if tier is not None else row["tier"]
+            if verifier_score is not None:
+                new_score = int(verifier_score)
+            elif model_name is not None and model_name != row["model_name"]:
+                new_score = compute_default_verifier_score(row["provider"], new_tier, new_model)
+            elif tier is not None and tier != row["tier"] and row["provider"] in ("claude", "gemini", "gpt", "custom"):
+                new_score = compute_default_verifier_score(row["provider"], new_tier, new_model)
+            else:
+                new_score = int(row["verifier_score"]) if row["verifier_score"] is not None else 5
+            new_role = role if role is not None else row["role"]
+            new_max = int(max_slots) if max_slots is not None else int(row["max_slots"])
+            role_changed = 1 if new_role != row["role"] else int(row["role_changed_unread"])
+            if new_role == "coordinator" and row["role"] != "coordinator":
+                conn.execute(
+                    "UPDATE nodes SET role='coder', role_changed_unread=1 WHERE role='coordinator' AND id != ?",
+                    (node_id,),
+                )
+            conn.execute(
+                """
+                UPDATE nodes
+                SET model_name=?, verifier_score=?, role=?, tier=?, max_slots=?,
+                    role_changed_unread=?, last_seen=?
+                WHERE id=?
+                """,
+                (new_model, new_score, new_role, new_tier, new_max, role_changed, now, node_id),
+            )
+            if new_role != row["role"]:
+                self._insert_message(
+                    conn,
+                    sender_id="hub",
+                    recipient_id=node_id,
+                    kind="handoff",
+                    content=f"Role updated: @{node_id} changed from {row['role']} to {new_role}.",
+                )
+            updated = conn.execute("SELECT * FROM nodes WHERE id=?", (node_id,)).fetchone()
+            return self._row_to_node(conn, updated)
 
     def delete_node(self, node_id: str) -> bool:
         now = iso_now()
@@ -939,6 +1239,11 @@ class SwarmDB:
                 conn.execute(
                     "UPDATE tasks SET review_lease_expires_at=?, updated_at=? "
                     "WHERE reviewer_id=? AND status='review'",
+                    (new_lease, now, node_id),
+                )
+                conn.execute(
+                    "UPDATE task_verifications SET lease_expires_at=?, updated_at=? "
+                    "WHERE verifier_id=? AND verdict='leased'",
                     (new_lease, now, node_id),
                 )
             updated = conn.execute("SELECT * FROM nodes WHERE id=?", (node_id,)).fetchone()
@@ -1125,11 +1430,17 @@ class SwarmDB:
                                     f"between '{item.title}' and existing task '{ex['id']}'."
                                 )
 
+            collab_mode = self.get_collaboration_mode(conn)
             min_wave = min(item.wave for item in items)
             for idx, item in enumerate(items):
                 tid = generated_ids[idx]
                 norm_paths = norm_paths_list[idx]
                 resolved_deps = resolved_deps_list[idx]
+                default_score, default_passes = compute_default_verify_targets(
+                    collab_mode, item.difficulty, item.kind
+                )
+                req_score = item.required_verify_score if item.required_verify_score is not None else default_score
+                min_passes = item.min_verify_passes if item.min_verify_passes is not None else default_passes
                 conn.execute(
                     """
                     INSERT INTO tasks(
@@ -1137,9 +1448,11 @@ class SwarmDB:
                         owned_paths_json, depends_on_json, preferred_provider, required_capabilities_json,
                         acceptance_criteria, test_command, context_files_json, attempt_count, max_retries,
                         assigned_to, reviewer_id, review_lease_expires_at,
+                        required_verify_score, current_verify_score, min_verify_passes, completed_verify_passes,
+                        review_round, coder_reject_cycles, coordinator_interventions, resolution_mode, vote_summary_json,
                         branch_name, result_summary, feedback, lease_expires_at,
                         created_by, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, 0, ?, NULL, NULL, NULL, NULL, NULL, NULL, NULL, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, 0, ?, NULL, NULL, NULL, ?, 0, ?, 0, 1, 0, 0, 'normal', NULL, NULL, NULL, NULL, NULL, ?, ?, ?)
                     """,
                     (
                         tid,
@@ -1158,13 +1471,15 @@ class SwarmDB:
                         item.test_command,
                         json.dumps(item.context_files),
                         item.max_retries,
+                        req_score,
+                        min_passes,
                         created_by,
                         now,
                         now,
                     ),
                 )
                 row = conn.execute("SELECT * FROM tasks WHERE id=?", (tid,)).fetchone()
-                created.append(self._row_to_task(row))
+                created.append(self._row_to_task(row, conn))
 
             if int(goal["current_wave"]) == 0 and min_wave > 0:
                 conn.execute(
@@ -1192,12 +1507,12 @@ class SwarmDB:
         query += " ORDER BY wave ASC, priority DESC, created_at ASC"
         with self.read() as conn:
             rows = conn.execute(query, params).fetchall()
-            return [self._row_to_task(r) for r in rows]
+            return [self._row_to_task(r, conn) for r in rows]
 
     def get_task(self, task_id: str) -> TaskRecord | None:
         with self.read() as conn:
             row = conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
-            return self._row_to_task(row) if row else None
+            return self._row_to_task(row, conn) if row else None
 
     def delete_task(self, task_id: str) -> bool:
         now = iso_now()
@@ -1208,6 +1523,7 @@ class SwarmDB:
             prev_owner = row["assigned_to"]
             prev_reviewer = row["reviewer_id"]
             goal_id = row["goal_id"]
+            conn.execute("DELETE FROM task_verifications WHERE task_id=?", (task_id,))
             conn.execute("DELETE FROM tasks WHERE id=?", (task_id,))
             for actor in {a for a in (prev_owner, prev_reviewer) if a}:
                 if self._count_active_slots(conn, actor) == 0:
@@ -1227,7 +1543,25 @@ class SwarmDB:
         feedback: str | None = None,
         assigned_to: str | None = None,
         reviewer_id: str | None = None,
+        acceptance_criteria: str | None = None,
+        required_verify_score: int | None = None,
+        min_verify_passes: int | None = None,
+        resolution_mode: str | None = None,
+        tie_break_verdict: str | None = None,
+        coordinator_id: str | None = None,
     ) -> TaskRecord | None:
+        if required_verify_score is not None and not (1 <= int(required_verify_score) <= 20):
+            raise ValueError("required_verify_score must be between 1 and 20.")
+        if min_verify_passes is not None and not (1 <= int(min_verify_passes) <= 10):
+            raise ValueError("min_verify_passes must be between 1 and 10.")
+        if resolution_mode is not None and resolution_mode not in (
+            "normal",
+            "weighted_vote",
+            "coordinator_override",
+        ):
+            raise ValueError(f"Invalid resolution_mode '{resolution_mode}'.")
+        if tie_break_verdict is not None and tie_break_verdict not in ("done", "failed"):
+            raise ValueError(f"Invalid tie_break_verdict '{tie_break_verdict}'.")
         now = iso_now()
         with self.transaction() as conn:
             row = conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
@@ -1236,14 +1570,95 @@ class SwarmDB:
             prev_status = row["status"]
             prev_owner = row["assigned_to"]
             prev_reviewer = row["reviewer_id"]
+            mode = self.get_collaboration_mode(conn)
+            vote_summary: dict[str, Any] = {}
+            if row["vote_summary_json"]:
+                try:
+                    parsed = json.loads(row["vote_summary_json"])
+                    if isinstance(parsed, dict):
+                        vote_summary = parsed
+                except (ValueError, TypeError):
+                    vote_summary = {}
+            previous_coder = vote_summary.get("previous_coder") or prev_owner
+
             new_status = status if status is not None else prev_status
+            if tie_break_verdict is not None:
+                new_status = tie_break_verdict
             new_branch = branch_name if branch_name is not None else row["branch_name"]
             new_summary = result_summary if result_summary is not None else row["result_summary"]
             new_feedback = feedback if feedback is not None else row["feedback"]
             new_assigned = assigned_to if assigned_to is not None else prev_owner
             new_reviewer = reviewer_id if reviewer_id is not None else prev_reviewer
+            new_criteria = (
+                acceptance_criteria if acceptance_criteria is not None else row["acceptance_criteria"]
+            )
+            new_req_score = (
+                int(required_verify_score)
+                if required_verify_score is not None
+                else int(row["required_verify_score"])
+            )
+            new_min_passes = (
+                int(min_verify_passes)
+                if min_verify_passes is not None
+                else int(row["min_verify_passes"])
+            )
+            new_resolution = resolution_mode if resolution_mode is not None else row["resolution_mode"]
             new_lease = row["lease_expires_at"]
             new_review_lease = row["review_lease_expires_at"]
+            new_current_score = int(row["current_verify_score"])
+            new_completed_passes = int(row["completed_verify_passes"])
+            new_attempt_count = int(row["attempt_count"])
+
+            # TEAMWORK handoff gate: entering review requires a result summary.
+            if (
+                mode == "teamwork"
+                and new_status == "review"
+                and prev_status != "review"
+                and not (new_summary and str(new_summary).strip())
+            ):
+                raise ValueError(
+                    "TEAMWORK mode requires a handoff result_summary when transitioning to review."
+                )
+
+            # Forbid coder self-approval in teamwork / high_precision
+            # (a coordinator tie-break is the explicit exception).
+            if (
+                mode in ("teamwork", "high_precision")
+                and new_status == "done"
+                and prev_status != "done"
+                and tie_break_verdict is None
+                and new_reviewer
+                and prev_owner
+                and new_reviewer == prev_owner
+            ):
+                raise ValueError(
+                    "Coder self-approval is forbidden in teamwork/high_precision mode."
+                )
+
+            reopening_escalated = (
+                prev_status == "failed"
+                and new_status == "pending"
+                and bool(vote_summary.get("awaiting_coordinator_intervention"))
+            )
+            if reopening_escalated:
+                vote_summary["awaiting_coordinator_intervention"] = False
+                vote_summary["coordinator_reopened_by"] = coordinator_id or "coordinator"
+                new_current_score = 0
+                new_completed_passes = 0
+
+            if tie_break_verdict is not None:
+                vote_summary["awaiting_tie_break"] = False
+                vote_summary["final_decision"] = f"{tie_break_verdict}_coordinator_tie_break"
+                vote_summary["tie_break_by"] = coordinator_id or "coordinator"
+                new_resolution = "coordinator_override"
+
+            if new_status == "review" and prev_status != "review":
+                # Fresh verification round accounting (round number itself is
+                # advanced by the reject/escalation path in submit_task_verification).
+                new_current_score = 0
+                new_completed_passes = 0
+                new_reviewer = reviewer_id
+                new_review_lease = None
 
             if new_status in ("review", "done", "failed", "pending"):
                 new_lease = None
@@ -1258,7 +1673,10 @@ class SwarmDB:
                 """
                 UPDATE tasks
                 SET status=?, branch_name=?, result_summary=?, feedback=?,
-                    assigned_to=?, reviewer_id=?, lease_expires_at=?, review_lease_expires_at=?, updated_at=?
+                    assigned_to=?, reviewer_id=?, lease_expires_at=?, review_lease_expires_at=?,
+                    acceptance_criteria=?, required_verify_score=?, min_verify_passes=?,
+                    resolution_mode=?, current_verify_score=?, completed_verify_passes=?,
+                    attempt_count=?, vote_summary_json=?, updated_at=?
                 WHERE id=?
                 """,
                 (
@@ -1270,10 +1688,29 @@ class SwarmDB:
                     new_reviewer,
                     new_lease,
                     new_review_lease,
+                    new_criteria,
+                    new_req_score,
+                    new_min_passes,
+                    new_resolution,
+                    new_current_score,
+                    new_completed_passes,
+                    new_attempt_count,
+                    json.dumps(vote_summary) if vote_summary else None,
                     now,
                     task_id,
                 ),
             )
+
+            if new_status == "review" and prev_status != "review":
+                conn.execute(
+                    "DELETE FROM task_verifications WHERE task_id=? AND verdict='leased'",
+                    (task_id,),
+                )
+            if new_status in ("done", "failed", "pending") and prev_status == "review":
+                conn.execute(
+                    "DELETE FROM task_verifications WHERE task_id=? AND review_round=? AND verdict='leased'",
+                    (task_id, int(row["review_round"])),
+                )
 
             # Implicitly ack deliveries for the acting agent
             if new_status in ("in_progress", "review") and (new_assigned or prev_owner):
@@ -1282,7 +1719,7 @@ class SwarmDB:
                 self._mark_agent_deliveries_acked(conn, new_reviewer or prev_reviewer)
 
             # Track per-node completion/failure counters on status transitions
-            stat_owner = new_assigned or prev_owner
+            stat_owner = new_assigned or prev_owner or previous_coder
             if stat_owner:
                 if new_status == "done" and prev_status != "done":
                     conn.execute(
@@ -1295,7 +1732,6 @@ class SwarmDB:
                         (stat_owner,),
                     )
 
-            # Update agent status to sleeping if they have no more active assigned/review tasks
             for actor in {a for a in (prev_owner, prev_reviewer) if a}:
                 if new_status in ("review", "done", "failed", "pending"):
                     if self._count_active_slots(conn, actor) == 0:
@@ -1304,8 +1740,21 @@ class SwarmDB:
                             (now, actor),
                         )
 
-            # Notify verifier (or @coordinator fallback if 0 healthy verifiers) or assignee automatically
-            if new_status == "review":
+            if tie_break_verdict is not None:
+                target = f"@{previous_coder} " if previous_coder else ""
+                self._insert_message(
+                    conn,
+                    sender_id=coordinator_id or "coordinator",
+                    recipient_id=previous_coder,
+                    kind="handoff",
+                    content=(
+                        f"@coordinator {target}Tie-break resolved for task {task_id} "
+                        f"({row['title']}): {tie_break_verdict} (coordinator_override)."
+                    ),
+                )
+                if new_status == "done":
+                    self._advance_goal_wave_if_ready(conn, row["goal_id"])
+            elif new_status == "review" and prev_status != "review":
                 if self._healthy_verifier_count(conn) > 0:
                     mention_target = "@verifier"
                 else:
@@ -1317,7 +1766,7 @@ class SwarmDB:
                     kind="system",
                     content=f"{mention_target} Task {task_id} ({row['title']}) ready for verification on branch '{new_branch or 'unspecified'}'.",
                 )
-            elif new_status == "failed" and new_feedback:
+            elif new_status == "failed" and new_feedback and prev_status != "failed":
                 target = f"@{prev_owner} " if prev_owner else "@coordinator "
                 self._insert_message(
                     conn,
@@ -1326,11 +1775,470 @@ class SwarmDB:
                     kind="feedback",
                     content=f"{target}Task {task_id} needs fixes: {new_feedback}",
                 )
-            elif new_status == "done":
+            elif new_status == "done" and prev_status != "done":
                 self._advance_goal_wave_if_ready(conn, row["goal_id"])
+            elif reopening_escalated:
+                self._insert_message(
+                    conn,
+                    sender_id=coordinator_id or "coordinator",
+                    recipient_id=previous_coder,
+                    kind="handoff",
+                    content=(
+                        f"@{previous_coder} Task {task_id} ({row['title']}) re-opened by "
+                        f"Coordinator after escalation; please fix and resubmit."
+                        if previous_coder
+                        else f"Task {task_id} ({row['title']}) re-opened by Coordinator after escalation."
+                    ),
+                )
 
             updated = conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
-            return self._row_to_task(updated)
+            return self._row_to_task(updated, conn)
+
+
+    # ---------- Weighted Verification Quorum ----------
+
+    def get_swarm_sizing(
+        self, conn: sqlite3.Connection | None = None
+    ) -> SwarmSizingRecord:
+        if conn is not None:
+            mode = self.get_collaboration_mode(conn)
+            nodes = self.list_nodes(conn)
+            tasks = [
+                self._row_to_task(r, conn)
+                for r in conn.execute("SELECT * FROM tasks").fetchall()
+            ]
+            return compute_swarm_sizing(mode, nodes, tasks)
+        with self.read() as rconn:
+            return self.get_swarm_sizing(rconn)
+
+    def submit_task_verification(
+        self, task_id: str, req: TaskVerifyRequest
+    ) -> dict[str, Any]:
+        from dataclasses import asdict
+
+        now = iso_now()
+        with self.transaction() as conn:
+            row = conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
+            if not row:
+                raise ValueError(f"Task '{task_id}' not found.")
+            if row["status"] != "review":
+                raise ValueError(
+                    f"Task '{task_id}' is not in review (status='{row['status']}')."
+                )
+            verifier_row = conn.execute(
+                "SELECT * FROM nodes WHERE id=?", (req.verifier_id,)
+            ).fetchone()
+            if not verifier_row:
+                raise ValueError(f"Verifier '{req.verifier_id}' is not registered.")
+            mode = self.get_collaboration_mode(conn)
+            prev_owner = row["assigned_to"]
+            if (
+                mode in ("teamwork", "high_precision")
+                and prev_owner
+                and req.verifier_id == prev_owner
+            ):
+                raise ValueError(
+                    "Coder self-approval is forbidden in teamwork/high_precision mode."
+                )
+
+            review_round = int(row["review_round"])
+            existing = conn.execute(
+                "SELECT * FROM task_verifications WHERE task_id=? AND review_round=? AND verifier_id=?",
+                (task_id, review_round, req.verifier_id),
+            ).fetchone()
+            verifier_score = (
+                int(existing["verifier_score"])
+                if existing and existing["verdict"] == "leased"
+                else int(verifier_row["verifier_score"])
+                if verifier_row["verifier_score"] is not None
+                else compute_default_verifier_score(
+                    verifier_row["provider"], verifier_row["tier"], verifier_row["model_name"]
+                )
+            )
+            severity = req.severity or (
+                "blocker"
+                if req.verdict == "reject"
+                else "nit"
+                if req.verdict == "approve_with_nits"
+                else "none"
+            )
+            if existing:
+                conn.execute(
+                    """
+                    UPDATE task_verifications
+                    SET verifier_score=?, verdict=?, severity=?, checklist_json=?, notes=?,
+                        tests_passed=?, syntax_ok=?, lease_expires_at=NULL, updated_at=?
+                    WHERE id=?
+                    """,
+                    (
+                        verifier_score,
+                        req.verdict,
+                        severity,
+                        json.dumps(req.checklist or {}),
+                        req.notes,
+                        1 if req.tests_passed else 0,
+                        1 if req.syntax_ok else 0,
+                        now,
+                        existing["id"],
+                    ),
+                )
+                verif_id = existing["id"]
+            else:
+                verif_id = short_id("verif")
+                conn.execute(
+                    """
+                    INSERT INTO task_verifications(
+                        id, task_id, review_round, verifier_id, verifier_score, verdict,
+                        severity, checklist_json, notes, tests_passed, syntax_ok,
+                        lease_expires_at, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)
+                    """,
+                    (
+                        verif_id,
+                        task_id,
+                        review_round,
+                        req.verifier_id,
+                        verifier_score,
+                        req.verdict,
+                        severity,
+                        json.dumps(req.checklist or {}),
+                        req.notes,
+                        1 if req.tests_passed else 0,
+                        1 if req.syntax_ok else 0,
+                        now,
+                        now,
+                    ),
+                )
+            self._mark_agent_deliveries_acked(conn, req.verifier_id)
+
+            task_before = self._row_to_task(
+                conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone(), conn
+            )
+            round_verifs = self._list_task_verifications_conn(conn, task_id, review_round)
+            evaluation = evaluate_verification_round(task_before, round_verifs)
+
+            old_summary: dict[str, Any] = {}
+            if row["vote_summary_json"]:
+                try:
+                    parsed = json.loads(row["vote_summary_json"])
+                    if isinstance(parsed, dict):
+                        old_summary = parsed
+                except (ValueError, TypeError):
+                    old_summary = {}
+            vote_summary = {**old_summary, **evaluation.vote_summary}
+            if prev_owner:
+                vote_summary["previous_coder"] = prev_owner
+            feedback = evaluation.consolidated_feedback
+            wake_targets: list[str] = []
+
+            if evaluation.outcome == "waiting":
+                conn.execute(
+                    """
+                    UPDATE tasks
+                    SET current_verify_score=?, completed_verify_passes=?,
+                        vote_summary_json=?, updated_at=?
+                    WHERE id=?
+                    """,
+                    (
+                        evaluation.approve_weight,
+                        evaluation.approved_passes,
+                        json.dumps(vote_summary),
+                        now,
+                        task_id,
+                    ),
+                )
+                if evaluation.pending_leases == 0:
+                    # Quorum not yet covered and nobody leased: wake more verifiers.
+                    wake_targets = ["verifier"]
+            elif evaluation.outcome in ("done", "weighted_vote_done"):
+                resolution = "weighted_vote" if evaluation.outcome == "weighted_vote_done" else "normal"
+                vote_summary["awaiting_coordinator_intervention"] = False
+                vote_summary["awaiting_tie_break"] = False
+                conn.execute(
+                    """
+                    UPDATE tasks
+                    SET status='done', current_verify_score=?, completed_verify_passes=?,
+                        resolution_mode=?, vote_summary_json=?, lease_expires_at=NULL,
+                        review_lease_expires_at=NULL, updated_at=?
+                    WHERE id=?
+                    """,
+                    (
+                        evaluation.approve_weight,
+                        evaluation.approved_passes,
+                        resolution,
+                        json.dumps(vote_summary),
+                        now,
+                        task_id,
+                    ),
+                )
+                conn.execute(
+                    "DELETE FROM task_verifications WHERE task_id=? AND review_round=? AND verdict='leased'",
+                    (task_id, review_round),
+                )
+                if prev_owner:
+                    conn.execute(
+                        "UPDATE nodes SET tasks_completed = tasks_completed + 1 WHERE id=?",
+                        (prev_owner,),
+                    )
+                self._insert_message(
+                    conn,
+                    sender_id=req.verifier_id,
+                    recipient_id=None,
+                    kind="handoff",
+                    content=(
+                        f"@coordinator Task {task_id} ({row['title']}) verified done "
+                        f"(quorum {evaluation.approve_weight}/{int(row['required_verify_score'])} pts, "
+                        f"{evaluation.approved_passes} pass(es), round {review_round}"
+                        f"{', weighted vote' if resolution == 'weighted_vote' else ''}). "
+                        f"Ready to merge/advance wave."
+                    ),
+                )
+                self._advance_goal_wave_if_ready(conn, row["goal_id"])
+                wake_targets = ["coordinator", "coder"]
+            elif evaluation.outcome == "retry_coder":
+                vote_summary["awaiting_coordinator_intervention"] = False
+                vote_summary["awaiting_tie_break"] = False
+                conn.execute(
+                    """
+                    UPDATE tasks
+                    SET status='pending', assigned_to=NULL, reviewer_id=NULL,
+                        lease_expires_at=NULL, review_lease_expires_at=NULL,
+                        current_verify_score=0, completed_verify_passes=0,
+                        review_round=?, coder_reject_cycles=?, feedback=?,
+                        vote_summary_json=?, updated_at=?
+                    WHERE id=?
+                    """,
+                    (
+                        review_round + 1,
+                        int(row["coder_reject_cycles"]) + 1,
+                        feedback,
+                        json.dumps(vote_summary),
+                        now,
+                        task_id,
+                    ),
+                )
+                target = f"@{prev_owner} " if prev_owner else ""
+                self._insert_message(
+                    conn,
+                    sender_id=req.verifier_id,
+                    recipient_id=prev_owner,
+                    kind="feedback",
+                    content=(
+                        f"{target}Task {task_id} ({row['title']}) needs fixes "
+                        f"(reject cycle {int(row['coder_reject_cycles']) + 1}/3, round {review_round}). "
+                        f"Consolidated verifier feedback:\n{feedback or 'Verification rejected.'}"
+                    ),
+                )
+                wake_targets = [prev_owner] if prev_owner else ["coder"]
+            elif evaluation.outcome == "escalate_coordinator":
+                vote_summary["awaiting_coordinator_intervention"] = True
+                vote_summary["awaiting_tie_break"] = False
+                conn.execute(
+                    """
+                    UPDATE tasks
+                    SET status='failed', assigned_to=NULL, reviewer_id=NULL,
+                        lease_expires_at=NULL, review_lease_expires_at=NULL,
+                        current_verify_score=?, completed_verify_passes=?,
+                        review_round=?, coordinator_interventions=?, feedback=?,
+                        vote_summary_json=?, updated_at=?
+                    WHERE id=?
+                    """,
+                    (
+                        evaluation.approve_weight,
+                        evaluation.approved_passes,
+                        review_round + 1,
+                        int(row["coordinator_interventions"]) + 1,
+                        feedback,
+                        json.dumps(vote_summary),
+                        now,
+                        task_id,
+                    ),
+                )
+                self._insert_message(
+                    conn,
+                    sender_id=req.verifier_id,
+                    recipient_id=None,
+                    kind="feedback",
+                    content=(
+                        f"@coordinator Escalation for task {task_id} ({row['title']}): "
+                        f"3 coder reject cycles exhausted, coordinator intervention "
+                        f"{int(row['coordinator_interventions']) + 1}/2 requested. "
+                        f"Previous coder: @{prev_owner}. Consolidated feedback:\n"
+                        f"{feedback or 'Verification rejected.'}"
+                    ),
+                )
+                wake_targets = ["coordinator"]
+            elif evaluation.outcome == "tie_break_coordinator":
+                vote_summary["awaiting_tie_break"] = True
+                vote_summary["awaiting_coordinator_intervention"] = False
+                conn.execute(
+                    """
+                    UPDATE tasks
+                    SET status='failed', assigned_to=NULL, reviewer_id=NULL,
+                        lease_expires_at=NULL, review_lease_expires_at=NULL,
+                        current_verify_score=?, completed_verify_passes=?,
+                        feedback=?, vote_summary_json=?, updated_at=?
+                    WHERE id=?
+                    """,
+                    (
+                        evaluation.approve_weight,
+                        evaluation.approved_passes,
+                        feedback,
+                        json.dumps(vote_summary),
+                        now,
+                        task_id,
+                    ),
+                )
+                self._insert_message(
+                    conn,
+                    sender_id=req.verifier_id,
+                    recipient_id=None,
+                    kind="feedback",
+                    content=(
+                        f"@coordinator Exact weighted-vote tie for task {task_id} "
+                        f"({row['title']}): approve {evaluation.approve_weight} vs "
+                        f"reject {evaluation.reject_weight}. Single binding tie-break "
+                        f"required (done or failed, no further review rounds)."
+                    ),
+                )
+                wake_targets = ["coordinator"]
+            elif evaluation.outcome == "weighted_vote_failed":
+                vote_summary["awaiting_coordinator_intervention"] = False
+                vote_summary["awaiting_tie_break"] = False
+                conn.execute(
+                    """
+                    UPDATE tasks
+                    SET status='failed', assigned_to=NULL, reviewer_id=NULL,
+                        lease_expires_at=NULL, review_lease_expires_at=NULL,
+                        current_verify_score=?, completed_verify_passes=?,
+                        attempt_count=?, resolution_mode='weighted_vote',
+                        feedback=?, vote_summary_json=?, updated_at=?
+                    WHERE id=?
+                    """,
+                    (
+                        evaluation.approve_weight,
+                        evaluation.approved_passes,
+                        int(row["max_retries"]),
+                        feedback,
+                        json.dumps(vote_summary),
+                        now,
+                        task_id,
+                    ),
+                )
+                if prev_owner:
+                    conn.execute(
+                        "UPDATE nodes SET tasks_failed = tasks_failed + 1 WHERE id=?",
+                        (prev_owner,),
+                    )
+                reason = (
+                    "Hard Objective Gate failed (syntax/tests)"
+                    if evaluation.hard_gate_failed
+                    else f"final weighted vote rejected ({evaluation.approve_weight} vs {evaluation.reject_weight})"
+                )
+                target = f"@{prev_owner} " if prev_owner else ""
+                self._insert_message(
+                    conn,
+                    sender_id=req.verifier_id,
+                    recipient_id=prev_owner,
+                    kind="feedback",
+                    content=(
+                        f"@coordinator {target}Task {task_id} ({row['title']}) terminally "
+                        f"failed: {reason}. No further review rounds."
+                    ),
+                )
+                wake_targets = ["coordinator"] + ([prev_owner] if prev_owner else [])
+            else:  # pragma: no cover - defensive
+                wake_targets = []
+
+            # Sleeping status for actors with no remaining active slots
+            for actor in {a for a in (prev_owner, req.verifier_id) if a}:
+                if self._count_active_slots(conn, actor) == 0:
+                    conn.execute(
+                        "UPDATE nodes SET status='sleeping', last_seen=? WHERE id=? AND status='working'",
+                        (now, actor),
+                    )
+
+            updated_row = conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
+            task_after = self._row_to_task(updated_row, conn)
+            verif_row = conn.execute(
+                "SELECT * FROM task_verifications WHERE id=?", (verif_id,)
+            ).fetchone()
+            return {
+                "task": task_after,
+                "verification": self._row_to_verification(verif_row),
+                "evaluation": asdict(evaluation),
+                "wake_targets": wake_targets,
+            }
+
+    def resolve_tie_break(
+        self,
+        task_id: str,
+        verdict: str,
+        coordinator_id: str,
+        notes: str | None = None,
+    ) -> TaskRecord | None:
+        if verdict not in ("done", "failed"):
+            raise ValueError(f"Invalid tie-break verdict '{verdict}'.")
+        now = iso_now()
+        with self.transaction() as conn:
+            row = conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
+            if not row:
+                return None
+            vote_summary: dict[str, Any] = {}
+            if row["vote_summary_json"]:
+                try:
+                    parsed = json.loads(row["vote_summary_json"])
+                    if isinstance(parsed, dict):
+                        vote_summary = parsed
+                except (ValueError, TypeError):
+                    vote_summary = {}
+            if not vote_summary.get("awaiting_tie_break"):
+                raise ValueError(f"Task '{task_id}' is not awaiting a coordinator tie-break.")
+            previous_coder = vote_summary.get("previous_coder") or row["assigned_to"]
+            vote_summary["awaiting_tie_break"] = False
+            vote_summary["final_decision"] = f"{verdict}_coordinator_tie_break"
+            vote_summary["tie_break_by"] = coordinator_id
+            if notes:
+                vote_summary["tie_break_notes"] = notes
+            conn.execute(
+                """
+                UPDATE tasks
+                SET status=?, resolution_mode='coordinator_override',
+                    assigned_to=NULL, reviewer_id=NULL, lease_expires_at=NULL,
+                    review_lease_expires_at=NULL, feedback=COALESCE(?, feedback),
+                    vote_summary_json=?, updated_at=?
+                WHERE id=?
+                """,
+                (verdict, notes, json.dumps(vote_summary), now, task_id),
+            )
+            if previous_coder:
+                if verdict == "done":
+                    conn.execute(
+                        "UPDATE nodes SET tasks_completed = tasks_completed + 1 WHERE id=?",
+                        (previous_coder,),
+                    )
+                else:
+                    conn.execute(
+                        "UPDATE nodes SET tasks_failed = tasks_failed + 1 WHERE id=?",
+                        (previous_coder,),
+                    )
+            target = f"@{previous_coder} " if previous_coder else ""
+            self._insert_message(
+                conn,
+                sender_id=coordinator_id,
+                recipient_id=previous_coder,
+                kind="handoff",
+                content=(
+                    f"@coordinator {target}Tie-break resolved for task {task_id} "
+                    f"({row['title']}): {verdict} (coordinator_override)."
+                    + (f" Notes: {notes}" if notes else "")
+                ),
+            )
+            if verdict == "done":
+                self._advance_goal_wave_if_ready(conn, row["goal_id"])
+            updated = conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
+            return self._row_to_task(updated, conn)
+
 
     def _advance_goal_wave_if_ready(self, conn: sqlite3.Connection, goal_id: str) -> None:
         now = iso_now()
@@ -1398,10 +2306,30 @@ class SwarmDB:
                     content=f"Lease expired for task {tid} ({r['title']}) previously held by @{owner}; returned to pending queue.",
                 )
 
-        # Also release expired review locks so another healthy verifier can pick them up
+        # Release expired parallel verification leases (straggler protection)
+        expired_verifs = conn.execute(
+            """
+            SELECT tv.id AS vid, tv.task_id AS task_id
+            FROM task_verifications tv
+            JOIN tasks t ON t.id = tv.task_id
+            WHERE tv.verdict='leased' AND tv.review_round = t.review_round
+              AND tv.lease_expires_at IS NOT NULL
+            """
+        ).fetchall()
+        touched_review: set[str] = set()
+        for ev in expired_verifs:
+            lease_row = conn.execute(
+                "SELECT lease_expires_at FROM task_verifications WHERE id=?", (ev["vid"],)
+            ).fetchone()
+            if lease_row and lease_row["lease_expires_at"] and parse_iso(lease_row["lease_expires_at"]) < now_dt:
+                conn.execute("DELETE FROM task_verifications WHERE id=?", (ev["vid"],))
+                touched_review.add(ev["task_id"])
+
+        # Also release expired legacy review locks so another verifier can pick them up;
+        # expiring the legacy lock also expires that reviewer's leased verification row.
         rev_rows = conn.execute(
             """
-            SELECT id, reviewer_id, review_lease_expires_at FROM tasks
+            SELECT id, reviewer_id, review_lease_expires_at, review_round FROM tasks
             WHERE status='review'
               AND reviewer_id IS NOT NULL
               AND review_lease_expires_at IS NOT NULL
@@ -1410,9 +2338,12 @@ class SwarmDB:
         for rr in rev_rows:
             if parse_iso(rr["review_lease_expires_at"]) < now_dt:
                 conn.execute(
-                    "UPDATE tasks SET reviewer_id=NULL, review_lease_expires_at=NULL, updated_at=? WHERE id=?",
-                    (now, rr["id"]),
+                    "DELETE FROM task_verifications WHERE task_id=? AND review_round=? AND verifier_id=? AND verdict='leased'",
+                    (rr["id"], int(rr["review_round"]), rr["reviewer_id"]),
                 )
+                touched_review.add(rr["id"])
+        for tid in touched_review:
+            self._refresh_task_reviewer(conn, tid, now)
         return reclaimed
 
     # ---------- Bundles ----------
@@ -1463,15 +2394,31 @@ class SwarmDB:
             next_status = "review" if syntax_ok else "failed"
             feedback = None if syntax_ok else f"Syntax check failed: {'; '.join(syntax_errors)}"
             for tid in task_ids:
-                conn.execute(
-                    """
-                    UPDATE tasks
-                    SET status=?, branch_name=?, result_summary=?, feedback=?,
-                        lease_expires_at=NULL, updated_at=?
-                    WHERE id=?
-                    """,
-                    (next_status, branch_name, summary, feedback, now, tid),
-                )
+                if syntax_ok:
+                    conn.execute(
+                        "DELETE FROM task_verifications WHERE task_id=? AND verdict='leased'",
+                        (tid,),
+                    )
+                    conn.execute(
+                        """
+                        UPDATE tasks
+                        SET status=?, branch_name=?, result_summary=?, feedback=?,
+                            lease_expires_at=NULL, reviewer_id=NULL, review_lease_expires_at=NULL,
+                            current_verify_score=0, completed_verify_passes=0, updated_at=?
+                        WHERE id=?
+                        """,
+                        (next_status, branch_name, summary, feedback, now, tid),
+                    )
+                else:
+                    conn.execute(
+                        """
+                        UPDATE tasks
+                        SET status=?, branch_name=?, result_summary=?, feedback=?,
+                            lease_expires_at=NULL, updated_at=?
+                        WHERE id=?
+                        """,
+                        (next_status, branch_name, summary, feedback, now, tid),
+                    )
 
             if not syntax_ok:
                 conn.execute(
@@ -1572,11 +2519,12 @@ class SwarmDB:
     def get_metrics(self, repo_configured: bool) -> SwarmMetrics:
         with self.read() as conn:
             nodes = self.list_nodes(conn)
-            tasks = [self._row_to_task(r) for r in conn.execute("SELECT * FROM tasks").fetchall()]
+            tasks = [self._row_to_task(r, conn) for r in conn.execute("SELECT * FROM tasks").fetchall()]
             bundles_total_row = conn.execute("SELECT COUNT(*) AS cnt FROM bundles").fetchone()
             bundles_ok_row = conn.execute("SELECT COUNT(*) AS cnt FROM bundles WHERE syntax_ok=1").fetchone()
             ctx_row = conn.execute("SELECT COUNT(*) AS cnt FROM context_entries").fetchone()
             policy = self.get_routing_policy(conn)
+            sizing = self.get_swarm_sizing(conn)
 
             status_counts = Counter(n.status for n in nodes)
             role_counts = Counter(n.role for n in nodes)
@@ -1607,6 +2555,9 @@ class SwarmDB:
                 context_entries=int(ctx_row["cnt"]) if ctx_row else 0,
                 repo_configured=repo_configured,
                 routing_policy=policy,
+                collaboration_mode=sizing.collaboration_mode,
+                online_verifier_pool_score=sizing.online_verifier_pool_score,
+                pending_verify_demand=sizing.pending_verify_demand,
             )
 
     # ---------- Messages & Board ----------

@@ -10,9 +10,15 @@
       composerPh: "Ask the swarm, or type / for commands…",
       cmdGoal: "Launch a goal", cmdTask: "Create a task",
       cmdSwarm: "Message the swarm / open SWARM", cmdTeamwork: "Post to TEAMWORK board",
+      cmdMode: "Switch collaboration mode",
       cmdPolicy: "Set routing policy", cmdSwap: "Swap agent roles",
       cmdReconnect: "Reconnect live stream", cmdHelp: "Show commands",
       swarmTitle: "SWARM", teamworkTitle: "TEAMWORK", overviewTitle: "Overview",
+      highPrecisionTitle: "High Precision", quorumLabel: "Quorum",
+      passesLabel: "Passes", roundLabel: "Round", coderCyclesLabel: "Coder Cycles",
+      coordHelpLabel: "Coord Help", resolutionLabel: "Resolution",
+      verifierBreakdown: "Verifier breakdown", tieBreakDone: "Tie-Break: Approve",
+      tieBreakFailed: "Tie-Break: Fail", awaitingTieBreak: "Awaiting coordinator tie-break",
       topologyTitle: "Live topology", inspectorTitle: "Agent inspector",
       presetsTitle: "Routing presets", telemetryTitle: "Fleet telemetry",
       quickSpawn: "Quick spawn", mentionBtn: "Mention", drainBtn: "Drain",
@@ -35,9 +41,15 @@
       composerPh: "از تیم بپرسید یا برای فرمان‌ها / تایپ کنید…",
       cmdGoal: "ثبت هدف جدید", cmdTask: "ساخت تسک",
       cmdSwarm: "پیام به تیم / باز کردن SWARM", cmdTeamwork: "ارسال به بورد TEAMWORK",
+      cmdMode: "تغییر حالت همکاری",
       cmdPolicy: "تنظیم سیاست مسیریابی", cmdSwap: "تعویض نقش ایجنت‌ها",
       cmdReconnect: "اتصال مجدد جریان زنده", cmdHelp: "نمایش فرمان‌ها",
       swarmTitle: "SWARM", teamworkTitle: "TEAMWORK", overviewTitle: "نمای کلی",
+      highPrecisionTitle: "دقت زیاد", quorumLabel: "امتیاز",
+      passesLabel: "پاس", roundLabel: "دور", coderCyclesLabel: "چرخه‌های کدنویس",
+      coordHelpLabel: "مداخله Coordinator", resolutionLabel: "نحوه حل",
+      verifierBreakdown: "جزئیات بازرس‌ها", tieBreakDone: "رأی نهایی: تأیید",
+      tieBreakFailed: "رأی نهایی: رد", awaitingTieBreak: "در انتظار رأی نهایی Coordinator",
       topologyTitle: "توپولوژی زنده", inspectorTitle: "بازرس ایجنت",
       presetsTitle: "پیش‌تنظیم‌های مسیریابی", telemetryTitle: "تله‌متری ناوگان",
       quickSpawn: "افزودن سریع", mentionBtn: "منشن", drainBtn: "تخلیه",
@@ -71,8 +83,7 @@
   var SLASH_COMMANDS = [
     { cmd: "/goal", usage: "/goal <title> | <desc>", descKey: "cmdGoal" },
     { cmd: "/task", usage: "/task <title> | <owned_paths_csv> | <desc>", descKey: "cmdTask" },
-    { cmd: "/swarm", usage: "/swarm <msg>", descKey: "cmdSwarm" },
-    { cmd: "/teamwork", usage: "/teamwork <msg>", descKey: "cmdTeamwork" },
+    { cmd: "/mode", usage: "/mode swarm|teamwork|high_precision", descKey: "cmdMode" },
     { cmd: "/policy", usage: "/policy save_ag|balanced|all_hands", descKey: "cmdPolicy" },
     { cmd: "/swap", usage: "/swap <node_a> <node_b>", descKey: "cmdSwap" },
     { cmd: "/reconnect", usage: "/reconnect", descKey: "cmdReconnect" },
@@ -112,14 +123,22 @@
         };
       }
       case "swarm":
-        if (!rest) return { kind: "view", view: "swarm" };
-        return {
-          kind: "message", view: "swarm",
-          text: rest.indexOf("@") === -1 ? "@coordinator [SWARM] " + rest : rest,
-        };
+        if (!rest) return { kind: "mode", mode: "swarm", view: "swarm" };
+        return { kind: "message", view: "swarm", text: rest };
       case "teamwork":
-        if (!rest) return { kind: "view", view: "teamwork" };
+        if (!rest) return { kind: "mode", mode: "teamwork", view: "teamwork" };
         return { kind: "message", view: "teamwork", text: rest };
+      case "high_precision":
+      case "precision":
+        if (!rest) return { kind: "mode", mode: "high_precision", view: "high_precision" };
+        return { kind: "message", view: "high_precision", text: rest };
+      case "mode": {
+        var modeName = rest.split(/\s+/)[0];
+        if (["swarm", "teamwork", "high_precision"].indexOf(modeName) === -1) {
+          return { kind: "noop", reason: "invalid_mode" };
+        }
+        return { kind: "mode", mode: modeName, view: modeName };
+      }
       case "policy": {
         var policy = rest.split(/\s+/)[0];
         if (POLICIES.indexOf(policy) === -1) return { kind: "noop", reason: "invalid_policy" };
@@ -443,6 +462,38 @@
     var t = typeof ctx.t === "function" ? ctx.t : function (k) { return I18N_STUDIO.en[k] || k; };
     var escapeHtml = ctx.escapeHtml;
     if (!task) { drawerEl.innerHTML = ""; return; }
+    var voteSummary = task.vote_summary || {};
+    var quorumLine =
+      t("quorumLabel") + " " + (task.current_verify_score || 0) + "/" +
+      (task.required_verify_score == null ? 2 : task.required_verify_score) + " pts · " +
+      t("passesLabel") + " " + (task.completed_verify_passes || 0) + "/" +
+      (task.min_verify_passes == null ? 1 : task.min_verify_passes) + " · " +
+      t("roundLabel") + " " + (task.review_round || 1) + " · " +
+      t("coderCyclesLabel") + " " + (task.coder_reject_cycles || 0) + "/3 · " +
+      t("coordHelpLabel") + " " + (task.coordinator_interventions || 0) + "/2";
+    var verifRows = (task.verifications && task.verifications.length)
+      ? task.verifications
+      : (voteSummary.votes || []);
+    var breakdown = verifRows.length
+      ? '<div class="verifier-breakdown"><h4>' + esc(escapeHtml, t("verifierBreakdown")) + "</h4><ul>" +
+        verifRows.map(function (v) {
+          return "<li>@" + esc(escapeHtml, v.verifier_id) +
+            ' <span class="tag mono">+' + esc(escapeHtml, v.verifier_score) + "</span>" +
+            ' <span class="tag">' + esc(escapeHtml, v.verdict) + "</span>" +
+            (v.severity && v.severity !== "none"
+              ? ' <span class="tag">' + esc(escapeHtml, v.severity) + "</span>" : "") +
+            (v.notes ? ' <span class="muted">' + esc(escapeHtml, v.notes) + "</span>" : "") +
+            "</li>";
+        }).join("") + "</ul></div>"
+      : "";
+    var tieBreak = voteSummary.awaiting_tie_break
+      ? '<div class="tie-break-actions"><span class="tag">' +
+        esc(escapeHtml, t("awaitingTieBreak")) + "</span>" +
+        '<button type="button" class="btn btn-primary btn-small" data-task-action="tie_break_done">' +
+        esc(escapeHtml, t("tieBreakDone")) + "</button>" +
+        '<button type="button" class="btn btn-danger btn-small" data-task-action="tie_break_failed">' +
+        esc(escapeHtml, t("tieBreakFailed")) + "</button></div>"
+      : "";
     var actions = [
       ["approve", t("approveBtn")], ["review", t("reviewBtn")],
       ["requeue", t("requeueBtn")], ["cancel", t("cancelBtn")],
@@ -464,6 +515,10 @@
       }).join(", ") + "</div>" +
       (task.acceptance_criteria
         ? '<p class="muted">' + renderMarkdownLite(task.acceptance_criteria, escapeHtml) + "</p>" : "") +
+      '<div class="quorum-telemetry mono">' + esc(escapeHtml, quorumLine) +
+      ' <span class="tag">' + esc(escapeHtml, t("resolutionLabel")) + ": " +
+      esc(escapeHtml, task.resolution_mode || "normal") + "</span></div>" +
+      breakdown + tieBreak +
       '<div class="node-actions">' + actions + "</div>";
     wire(drawerEl, "[data-task-action]", "click", function (el) {
       var action = el.getAttribute("data-task-action");
@@ -494,6 +549,7 @@
       { action: "view", value: "overview", label: t("overviewTitle") },
       { action: "view", value: "swarm", label: t("swarmTitle") },
       { action: "view", value: "teamwork", label: t("teamworkTitle") },
+      { action: "view", value: "high_precision", label: t("highPrecisionTitle") + " · دقت زیاد (high_precision)" },
       { action: "reconnect", value: "", label: t("reconnectNow") },
       { action: "add-agent", value: "", label: t("addAgent") },
     ];

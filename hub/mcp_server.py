@@ -13,6 +13,7 @@ from hub.models import (
     RoleSwapRequest,
     TaskBulkCreateRequest,
     TaskUpdateRequest,
+    TaskVerifyRequest,
 )
 from hub.router import claim_next_work, handle_quota_exhausted
 
@@ -32,6 +33,8 @@ MCP_TOOLS: list[dict[str, Any]] = [
                 "max_slots": {"type": "integer", "minimum": 1, "maximum": 20},
                 "capabilities": {"type": "array", "items": {"type": "string"}},
                 "tags": {"type": "array", "items": {"type": "string"}},
+                "model_name": {"type": "string", "description": "Model name (e.g. neon=6, hydrogen=4, muse=2 verifier weight)."},
+                "verifier_score": {"type": "integer", "minimum": 1, "maximum": 20},
             },
         },
     },
@@ -73,6 +76,14 @@ MCP_TOOLS: list[dict[str, Any]] = [
                 "branch_name": {"type": "string"},
                 "result_summary": {"type": "string"},
                 "feedback": {"type": "string"},
+                "assigned_to": {"type": "string"},
+                "reviewer_id": {"type": "string"},
+                "acceptance_criteria": {"type": "string"},
+                "required_verify_score": {"type": "integer", "minimum": 1, "maximum": 20},
+                "min_verify_passes": {"type": "integer", "minimum": 1, "maximum": 10},
+                "resolution_mode": {"type": "string", "enum": ["normal", "weighted_vote", "coordinator_override"]},
+                "tie_break_verdict": {"type": "string", "enum": ["done", "failed"]},
+                "coordinator_id": {"type": "string"},
             },
         },
     },
@@ -191,6 +202,38 @@ MCP_TOOLS: list[dict[str, Any]] = [
                         "properties": {"task_id": {"type": "string"}}},
     },
     {
+        "name": "set_collaboration_mode",
+        "description": "Set the real backend collaboration mode (swarm, teamwork, or high_precision / دقت زیاد).",
+        "inputSchema": {"type": "object", "required": ["collaboration_mode"],
+                        "properties": {"collaboration_mode": {"type": "string",
+                                       "enum": ["swarm", "teamwork", "high_precision"]}}},
+    },
+    {
+        "name": "update_node",
+        "description": "Update a node's model_name, verifier_score, role, tier, or max_slots.",
+        "inputSchema": {"type": "object", "required": ["node_id"],
+                        "properties": {"node_id": {"type": "string"},
+                                       "model_name": {"type": "string"},
+                                       "verifier_score": {"type": "integer", "minimum": 1, "maximum": 20},
+                                       "role": {"type": "string", "enum": ["coordinator", "coder", "verifier"]},
+                                       "tier": {"type": "string", "enum": ["high", "medium", "fast"]},
+                                       "max_slots": {"type": "integer", "minimum": 1, "maximum": 20}}},
+    },
+    {
+        "name": "verify_task",
+        "description": "Submit a weighted verifier verdict (approve, approve_with_nits, reject) for a task in review.",
+        "inputSchema": {"type": "object", "required": ["task_id", "verifier_id", "verdict"],
+                        "properties": {"task_id": {"type": "string"},
+                                       "verifier_id": {"type": "string"},
+                                       "verdict": {"type": "string",
+                                                   "enum": ["approve", "approve_with_nits", "reject"]},
+                                       "severity": {"type": "string", "enum": ["none", "nit", "blocker"]},
+                                       "notes": {"type": "string"},
+                                       "checklist": {"type": "object"},
+                                       "tests_passed": {"type": "boolean"},
+                                       "syntax_ok": {"type": "boolean"}}},
+    },
+    {
         "name": "get_metrics",
         "description": "Swarm metrics: nodes by role/provider/status, tasks by status, bundles, context entries.",
         "inputSchema": {"type": "object", "properties": {}},
@@ -276,6 +319,13 @@ def handle_mcp_request(
                 result_summary=upd.result_summary,
                 feedback=upd.feedback,
                 assigned_to=upd.assigned_to,
+                reviewer_id=upd.reviewer_id,
+                acceptance_criteria=upd.acceptance_criteria,
+                required_verify_score=upd.required_verify_score,
+                min_verify_passes=upd.min_verify_passes,
+                resolution_mode=upd.resolution_mode,
+                tie_break_verdict=upd.tie_break_verdict,
+                coordinator_id=upd.coordinator_id,
             )
             if not updated:
                 raise ValueError(f"Task '{task_id}' not found.")
@@ -325,8 +375,15 @@ def handle_mcp_request(
             state_changed = True
         elif tool_name == "read_board":
             limit = int(args.get("limit", 50))
+            mode_fn = getattr(db, "get_collaboration_mode", None)
+            sizing_fn = getattr(db, "get_swarm_sizing", None)
+            sizing = sizing_fn() if callable(sizing_fn) else None
             res = {
                 "routing_policy": db.get_routing_policy(),
+                "collaboration_mode": mode_fn() if callable(mode_fn) else "swarm",
+                "swarm_sizing": (
+                    sizing.model_dump() if hasattr(sizing, "model_dump") else sizing
+                ),
                 "active_goal": (g.model_dump() if (g := db.get_active_goal()) else None),
                 "nodes": [n.model_dump() for n in db.list_nodes()],
                 "tasks": [t.model_dump() for t in db.list_tasks()],
@@ -381,6 +438,49 @@ def handle_mcp_request(
         elif tool_name == "cancel_task":
             task_id = args.get("task_id") or args.get("id")
             res = {"deleted": db.delete_task(task_id), "task_id": task_id}
+            state_changed = True
+        elif tool_name == "set_collaboration_mode":
+            mode = args.get("collaboration_mode") or args.get("mode")
+            new_mode = db.set_collaboration_mode(mode)
+            sizing_fn = getattr(db, "get_swarm_sizing", None)
+            sizing = sizing_fn() if callable(sizing_fn) else None
+            res = {
+                "collaboration_mode": new_mode,
+                "swarm_sizing": (
+                    sizing.model_dump() if hasattr(sizing, "model_dump") else sizing
+                ),
+            }
+            state_changed = True
+        elif tool_name == "update_node":
+            node_id = args.get("node_id") or args.get("agent_id")
+            node = db.update_node(
+                node_id=node_id,
+                model_name=args.get("model_name"),
+                verifier_score=args.get("verifier_score"),
+                role=args.get("role"),
+                tier=args.get("tier"),
+                max_slots=args.get("max_slots"),
+            )
+            if node is None:
+                raise ValueError(f"Node '{node_id}' not found.")
+            res = node.model_dump()
+            state_changed = True
+        elif tool_name == "verify_task":
+            task_id = args["task_id"]
+            verify_req = TaskVerifyRequest(
+                **{k: v for k, v in args.items() if k != "task_id"}
+            )
+            result = db.submit_task_verification(task_id, verify_req)
+
+            def _dump(value: Any) -> Any:
+                return value.model_dump() if hasattr(value, "model_dump") else value
+
+            res = {
+                "task": _dump(result["task"]),
+                "verification": _dump(result["verification"]),
+                "evaluation": _dump(result["evaluation"]),
+                "wake_targets": result.get("wake_targets") or [],
+            }
             state_changed = True
         elif tool_name == "get_metrics":
             res = db.get_metrics(repo_configured=git_sync.is_configured()).model_dump()

@@ -45,6 +45,7 @@
   let contextEntries = [];
   let liveFallback = null;
   const Studio = window.SwarmGeminiStudio || null;
+  const Pipeline = window.SwarmPipelineStudio || null;
 
   const I18N = {
     en: {
@@ -130,11 +131,22 @@
       updatedByLabel: "by", noMatchingAgents: "No agents match these filters.",
       waveProgress: "done", inspectBtn: "Inspect",
       viewOverview: "Overview", swarmTopologySub: "Live agent topology",
+      viewHighPrecision: "High Precision",
+      hpSubtitle: "Parallel weighted multi-verifier quorum",
+      modelLabel: "Model", verifierScoreLabel: "Verifier Score",
+      engineActiveLabel: "Active engine",
+      engineSwarmTitle: "SWARM engine",
+      engineSwarmDesc: "Flat maximum-throughput parallel mesh across healthy coders with owned_paths locks and standard verification.",
+      engineTeamworkTitle: "TEAMWORK engine",
+      engineTeamworkDesc: "Structured role pipeline: Wave 0 contracts, specialist coders, independent verifier gate, wave advance. Coder self-approval is forbidden.",
+      engineHighPrecisionTitle: "High Precision engine",
+      engineHighPrecisionDesc: "Heavy multi-agent swarm with blind double-verification, weighted multi-verifier quorum, and bounded escalation (3 coder cycles, 2 coordinator interventions, final weighted vote).",
+      quorumBadgeLabel: "Quorum", passesBadgeLabel: "Passes",
       teamworkSummarySub: "Goal, waves and delivery pipeline",
       roleCoordinator: "Coordinator", roleCoder: "Coders", roleVerifier: "Verifiers",
       twGoal: "Goal", twTasksByStatus: "Tasks by status", twBundles: "Bundles",
       twMessages: "Board messages", twContext: "Blackboard entries",
-      studioComposerPh: "Ask @coordinator, or type /swarm, /teamwork, /goal, /task, /policy...",
+      studioComposerPh: "Ask @coordinator, or type /mode, /goal, /task, /policy, /swap...",
       runCmdBtn: "Run", syncNowPill: "Sync Now",
       paletteTitle: "Command Palette", palettePh: "Jump to view, agent, policy, or slash command...",
       newTaskBtn: "+ New Task", newTaskTitle: "Create Task",
@@ -235,11 +247,22 @@
       updatedByLabel: "توسط", noMatchingAgents: "ایجنت مطابق این فیلترها نیست.",
       waveProgress: "انجام‌شده", inspectBtn: "مشاهده",
       viewOverview: "نمای کلی", swarmTopologySub: "توپولوژی زنده‌ی ایجنت‌ها",
+      viewHighPrecision: "دقت زیاد",
+      hpSubtitle: "حد نصاب موازی چندبازرسه با امتیاز وزنی",
+      modelLabel: "مدل", verifierScoreLabel: "امتیاز بازرس",
+      engineActiveLabel: "موتور فعال",
+      engineSwarmTitle: "موتور SWARM",
+      engineSwarmDesc: "شبکه‌ی موازی تخت با بیشترین توان میان کدنویس‌های سالم، قفل مسیرهای فایل و بازرسی استاندارد.",
+      engineTeamworkTitle: "موتور TEAMWORK",
+      engineTeamworkDesc: "خط لوله‌ی نقش‌محور: قراردادهای موج صفر، کدنویس‌های متخصص، دروازه‌ی بازرس مستقل و پیشروی موج. تأیید خود کدنویس ممنوع است.",
+      engineHighPrecisionTitle: "موتور دقت زیاد",
+      engineHighPrecisionDesc: "سوارم سنگین چندایجنت با بازرسی کور دوگانه، حد نصاب وزنی چندبازرسه و تشدید محدود (۳ چرخه‌ی کدنویس، ۲ مداخله‌ی هماهنگ‌کننده، رأی وزنی نهایی).",
+      quorumBadgeLabel: "امتیاز", passesBadgeLabel: "پاس",
       teamworkSummarySub: "هدف، موج‌ها و خط تحویل کار",
       roleCoordinator: "هماهنگ‌کننده", roleCoder: "کدنویس‌ها", roleVerifier: "بازرس‌ها",
       twGoal: "هدف", twTasksByStatus: "تسک‌ها بر اساس وضعیت", twBundles: "بسته‌ها",
       twMessages: "پیام‌های بورد", twContext: "ورودی‌های تخته‌ی مشترک",
-      studioComposerPh: "از @coordinator بپرسید یا /swarm، /teamwork، /goal، /task، /policy بنویسید...",
+      studioComposerPh: "از @coordinator بپرسید یا /mode، /goal، /task، /policy، /swap بنویسید...",
       runCmdBtn: "اجرا", syncNowPill: "همگام‌سازی فوری",
       paletteTitle: "پالت فرمان سریع", palettePh: "پرش به نما، ایجنت، سیاست یا فرمان...",
       newTaskBtn: "+ تسک جدید", newTaskTitle: "ساخت تسک جدید",
@@ -360,9 +383,11 @@
     updateLatencyBadge();
   }
 
-  // ---- Views: Overview / SWARM / TEAMWORK (same live state, calmer focus) ----
+  // ---- Views: Overview / SWARM / TEAMWORK / High Precision (real backend modes) ----
+  const COLLABORATION_MODES = ["swarm", "teamwork", "high_precision"];
+
   function setView(view) {
-    currentView = ["overview", "swarm", "teamwork"].includes(view) ? view : "overview";
+    currentView = ["overview", "swarm", "teamwork", "high_precision"].includes(view) ? view : "overview";
     document.body.dataset.view = currentView;
     try { localStorage.setItem("cloud_swarm_view", currentView); } catch (_) {}
     document.querySelectorAll(".view-tab").forEach((btn) => {
@@ -370,6 +395,43 @@
       btn.classList.toggle("active", active);
       btn.setAttribute("aria-selected", active ? "true" : "false");
     });
+  }
+
+  async function switchCollaborationMode(mode) {
+    if (!COLLABORATION_MODES.includes(mode)) {
+      setView(mode);
+      return;
+    }
+    setView(mode);
+    if (currentState) {
+      renderModeEngineBanner({ ...currentState, collaboration_mode: mode });
+    }
+    try {
+      await api("PATCH", "/api/collaboration-mode", { collaboration_mode: mode });
+    } catch (err) {
+      notify(err.message, "error");
+    }
+  }
+
+  function renderModeEngineBanner(state) {
+    const el = $("mode-engine-banner");
+    if (!el) return;
+    const mode = COLLABORATION_MODES.includes(state && state.collaboration_mode)
+      ? state.collaboration_mode
+      : "swarm";
+    const titleKey = mode === "teamwork"
+      ? "engineTeamworkTitle"
+      : (mode === "high_precision" ? "engineHighPrecisionTitle" : "engineSwarmTitle");
+    const descKey = mode === "teamwork"
+      ? "engineTeamworkDesc"
+      : (mode === "high_precision" ? "engineHighPrecisionDesc" : "engineSwarmDesc");
+    const warning = state && state.swarm_sizing && state.swarm_sizing.bottleneck_warning;
+    el.dataset.mode = mode;
+    el.innerHTML =
+      `<span class="meta-tag">${escapeHtml(t("engineActiveLabel"))}</span>` +
+      `<strong>${escapeHtml(t(titleKey))}</strong>` +
+      `<span>${escapeHtml(t(descKey))}</span>` +
+      (warning ? `<span class="sizing-warning" role="alert">${escapeHtml(warning)}</span>` : "");
   }
 
   function setBoardMode(mode) {
@@ -510,6 +572,10 @@
       if (preset.provider && $("aa-provider")) $("aa-provider").value = preset.provider;
       if (preset.role && $("aa-role")) $("aa-role").value = preset.role;
       if (preset.tier && $("aa-tier")) $("aa-tier").value = preset.tier;
+      if ($("aa-model")) $("aa-model").value = preset.model_name || "";
+      if ($("aa-score")) {
+        $("aa-score").value = preset.verifier_score != null ? String(preset.verifier_score) : "";
+      }
     }
     $("add-agent-modal").classList.remove("hidden");
   }
@@ -559,6 +625,11 @@
             if (!confirm(`${t("confirmCancelTask")} ${targetTask.id}?`)) return;
             await api("DELETE", `/api/tasks/${encodeURIComponent(targetTask.id)}`);
             closeTaskDrawer();
+          } else if (action === "tie_break_done" || action === "tie_break_failed") {
+            await api("PATCH", `/api/tasks/${encodeURIComponent(targetTask.id)}`, {
+              tie_break_verdict: action === "tie_break_done" ? "done" : "failed",
+              coordinator_id: "coordinator",
+            });
           } else {
             const statusMap = { approve: "done", review: "review", requeue: "pending" };
             const nextStatus = statusMap[action];
@@ -576,8 +647,59 @@
   }
 
   function renderStudioEnhancements(state) {
-    if (!Studio) return;
     const nodes = state.nodes || [];
+
+    // TEAMWORK SVG pipeline + High Precision quorum studio
+    if (Pipeline) {
+      if (typeof Pipeline.renderTeamworkPipeline === "function") {
+        Pipeline.renderTeamworkPipeline($("teamwork-pipeline-root"), state, {
+          t,
+          lang,
+          escapeHtml,
+          onInspectTask: openTaskDrawer,
+          onSelectNode: (id) => {
+            selectedSwarmNodeId = id;
+            setView("swarm");
+            if (currentState) renderStudioEnhancements(currentState);
+          },
+        });
+      }
+      if (typeof Pipeline.renderHighPrecisionStudio === "function") {
+        Pipeline.renderHighPrecisionStudio($("high-precision-root"), state, {
+          t,
+          lang,
+          escapeHtml,
+          onInspectTask: openTaskDrawer,
+          onSelectNode: (id) => {
+            selectedSwarmNodeId = id;
+            setView("swarm");
+            if (currentState) renderStudioEnhancements(currentState);
+          },
+          onOpenAddAgent: openAddAgentPreset,
+          onUpdateNode: async (nodeId, patch) => {
+            try {
+              await api("PATCH", `/api/nodes/${encodeURIComponent(nodeId)}`, patch);
+              notify(t("toastSaved"), "ok");
+            } catch (err) {
+              notify(err.message, "error");
+            }
+          },
+          onTieBreak: async (taskId, verdict) => {
+            try {
+              await api("PATCH", `/api/tasks/${encodeURIComponent(taskId)}`, {
+                tie_break_verdict: verdict,
+                coordinator_id: "coordinator",
+              });
+              notify(t("toastTaskUpdated"), "ok");
+            } catch (err) {
+              notify(err.message, "error");
+            }
+          },
+        });
+      }
+    }
+
+    if (!Studio) return;
 
     // Interactive SWARM Studio (SVG topology + inspector + presets + telemetry)
     const studioRoot = $("swarm-studio-root");
@@ -691,6 +813,7 @@
     $("m-bundles").textContent = String(bundles.length);
     $("repo-indicator").textContent = state.repo_configured ? t("repoReady") : t("repoOff");
     $("roster-count").textContent = `${nodes.length} ${t("nodesUnit")}`;
+    renderModeEngineBanner(state);
     renderSwarmTopology(nodes);
     renderTeamworkSummary(state, activeGoal);
     renderStudioEnhancements(state);
@@ -712,6 +835,10 @@
             .join("");
           const badges = [...(n.capabilities || []), ...(n.tags || [])]
             .map((b) => `<span class="tag tag-badge">${escapeHtml(b)}</span>`).join("");
+          const modelBadge = n.model_name
+            ? `<span class="tag mono">${escapeHtml(n.model_name)}</span>` : "";
+          const scoreBadge = n.verifier_score != null
+            ? `<span class="tag mono" title="${escapeHtml(t("verifierScoreLabel"))}">+${escapeHtml(n.verifier_score)}</span>` : "";
           return `
             <div class="node-card">
               <div class="node-top">
@@ -725,7 +852,7 @@
                 <span class="tag">${escapeHtml(n.tier)}</span>
                 <span class="tag">${n.transport === "bundle" ? t("transportBundle") : t("transportGit")}</span>
                 <span class="tag tag-status-${escapeHtml(n.status)}">${escapeHtml(formatStatusLabel(n.status))}</span>
-                ${badges}
+                ${modelBadge}${scoreBadge}${badges}
               </div>
               <div class="node-meta mono">
                 <span>${escapeHtml(t("lastSeenLabel"))} ${escapeHtml(relativeAge(n.last_seen))}</span>
@@ -801,6 +928,14 @@
           const owner = task.assigned_to ? `<span class="tag mono">@${escapeHtml(task.assigned_to)}</span>` : "";
           const reviewer = task.reviewer_id ? `<span class="tag mono">${escapeHtml(t("reviewerLabel"))}: @${escapeHtml(task.reviewer_id)}</span>` : "";
           const testBadge = task.test_command ? `<span class="tag mono" dir="ltr" title="${escapeHtml(task.test_command)}">test: ${escapeHtml(task.test_command)}</span>` : "";
+          const showQuorum = (task.required_verify_score || 0) > 2
+            || (task.min_verify_passes || 0) > 1
+            || (task.coder_reject_cycles || 0) > 0
+            || (task.coordinator_interventions || 0) > 0
+            || state.collaboration_mode === "high_precision";
+          const quorumBadge = showQuorum
+            ? `<span class="tag mono vote-tally-badge">${escapeHtml(t("quorumBadgeLabel"))} ${task.current_verify_score || 0}/${task.required_verify_score ?? 2} pts · ${escapeHtml(t("passesBadgeLabel"))} ${task.completed_verify_passes || 0}/${task.min_verify_passes ?? 1} · R${task.review_round ?? 1} · Cycles ${task.coder_reject_cycles || 0}/3 · Coord ${task.coordinator_interventions || 0}/2</span>`
+            : "";
           const cancel = task.status !== "done"
             ? `<button type="button" class="btn btn-ghost btn-small cancel-task-btn" data-task="${escapeHtml(task.id)}">${escapeHtml(t("cancelBtn"))}</button>` : "";
           return `
@@ -816,7 +951,7 @@
                 <span class="tag">${escapeHtml(task.kind)}</span>
                 <span class="tag mono">${escapeHtml(t("priorityLabel"))}${task.priority ?? 50}</span>
                 <span class="tag mono">${escapeHtml(t("attemptsLabel"))} ${task.attempt_count || 0}/${task.max_retries ?? 3}</span>
-                ${owner}${reviewer}${branch}${testBadge}
+                ${owner}${reviewer}${branch}${testBadge}${quorumBadge}
               </div>
               <div class="path-list" dir="ltr" title="File Ownership Lock">${escapeHtml(t("lockPrefix"))} ${escapeHtml(paths)}</div>
               <div class="node-actions">${cancel}</div>
@@ -1180,14 +1315,16 @@
     renderContext();
   }
 
-  function fallbackJoinPrompt({ provider, role, tier, max_slots, agent_id }) {
+  function fallbackJoinPrompt({ provider, role, tier, max_slots, agent_id, model_name, verifier_score }) {
+    const modelArg = model_name ? ` --model ${model_name}` : "";
+    const scoreArg = verifier_score != null ? ` --verifier-score ${verifier_score}` : "";
     const host = location.hostname || "<VPS_IP>";
     return [
       `Join the Cloud Swarm Hub as a ${provider} agent using the swarm-teamwork skill, in a persistent autonomous loop.`,
       ``,
       `export SWARM_SSH_TARGET="swarm@${host}"`,
       `export SWARM_SSH_PASSWORD="<SWARM_SSH_PASSWORD>"`,
-      `python3 skills/swarm-teamwork/scripts/swarm_client.py register --id ${agent_id} --provider ${provider} --tier ${tier} --role ${role} --max-slots ${max_slots}`,
+      `python3 skills/swarm-teamwork/scripts/swarm_client.py register --id ${agent_id} --provider ${provider} --tier ${tier} --role ${role} --max-slots ${max_slots}${modelArg}${scoreArg}`,
       `# Export the returned id as SWARM_AGENT_ID (id "auto" = unlimited zero-numbering scaling).`,
       `# Then loop forever: swarm_wait.py --agent "$SWARM_AGENT_ID" --mode single --auto-ack`,
       `# -> start claimed tasks automatically (ask only @coordinator on the board if blocked)`,
@@ -1205,8 +1342,13 @@
       if (parsed.reason === "help") openPalette("/");
       return;
     }
+    if (parsed.kind === "mode") {
+      await switchCollaborationMode(parsed.mode);
+      return;
+    }
     if (parsed.kind === "view") {
-      setView(parsed.view);
+      if (COLLABORATION_MODES.includes(parsed.view)) await switchCollaborationMode(parsed.view);
+      else setView(parsed.view);
       return;
     }
     if (parsed.kind === "reconnect") {
@@ -1256,7 +1398,7 @@
       return;
     }
     if (parsed.kind === "message") {
-      if (parsed.view === "swarm" || parsed.view === "teamwork") setView(parsed.view);
+      if (COLLABORATION_MODES.includes(parsed.view)) setView(parsed.view);
       await api("POST", "/api/messages", { sender_id: "user", kind: "chat", content: parsed.text });
     }
   }
@@ -1328,7 +1470,11 @@
     Studio.renderCommandPalette(box, query, currentState, {
       t,
       escapeHtml,
-      onSwitchMode: (mode) => { setView(mode); closePalette(); },
+      onSwitchMode: (mode) => {
+        closePalette();
+        if (COLLABORATION_MODES.includes(mode)) switchCollaborationMode(mode);
+        else setView(mode);
+      },
       onSelectNode: (nodeId) => {
         selectedSwarmNodeId = nodeId;
         setView("swarm");
@@ -1615,6 +1761,12 @@
       max_slots: Math.min(20, Math.max(1, parseInt($("aa-slots").value, 10) || 1)),
       agent_id: $("aa-agent-id").value.trim() || "auto",
     };
+    const aaModel = $("aa-model") ? $("aa-model").value.trim() : "";
+    if (aaModel) payload.model_name = aaModel;
+    const aaScore = $("aa-score") ? parseInt($("aa-score").value, 10) : NaN;
+    if (!Number.isNaN(aaScore) && aaScore >= 1 && aaScore <= 20) {
+      payload.verifier_score = aaScore;
+    }
     try {
       const data = await api("POST", "/api/join-prompt", payload);
       $("aa-prompt").value = data.prompt || data.cli_snippet || fallbackJoinPrompt(payload);
@@ -1657,7 +1809,14 @@
   });
 
   document.querySelectorAll(".view-tab").forEach((btn) => {
-    btn.addEventListener("click", () => setView(btn.dataset.viewTarget));
+    btn.addEventListener("click", () => {
+      const targetMode = btn.dataset.viewTarget;
+      if (COLLABORATION_MODES.includes(targetMode)) {
+        switchCollaborationMode(targetMode);
+      } else {
+        setView("overview");
+      }
+    });
   });
 
   // Boot

@@ -17,7 +17,16 @@ from hub.db import (
     short_id,
     utc_now,
 )
-from hub.models import NextWorkResponse, NodeRecord, RoutingPolicy, TaskRecord
+from hub.models import (
+    OBSESSIVE_AUDIT_CHECKLIST,
+    NextWorkResponse,
+    NodeRecord,
+    RoutingPolicy,
+    SwarmSizingRecord,
+    TaskRecord,
+    TaskVerificationRecord,
+)
+from hub.quorum import build_mode_directive, redact_blind_verifications, select_parallel_verifiers
 
 if TYPE_CHECKING:
     from hub.git_sync import GitSyncManager
@@ -117,6 +126,81 @@ def _locked_paths_for_other_agents(conn: sqlite3.Connection, agent_id: str) -> l
     return locked
 
 
+def _to_task(db: SwarmDB, row: sqlite3.Row, conn: sqlite3.Connection) -> TaskRecord:
+    """Hydrate a task row, passing conn so verifications/vote_summary are populated."""
+    try:
+        return db._row_to_task(row, conn)
+    except TypeError:
+        return db._row_to_task(row)  # type: ignore[call-arg]
+
+
+def _collaboration_mode(db: SwarmDB, conn: sqlite3.Connection) -> str:
+    getter = getattr(db, "get_collaboration_mode", None)
+    if getter is None:
+        return "swarm"
+    try:
+        return getter(conn)
+    except TypeError:
+        return getter()
+
+
+def _swarm_sizing(
+    db: SwarmDB,
+    conn: sqlite3.Connection,
+    mode: str,
+    nodes: list[NodeRecord],
+    tasks: list[TaskRecord],
+) -> SwarmSizingRecord:
+    getter = getattr(db, "get_swarm_sizing", None)
+    if getter is not None:
+        try:
+            return getter(conn)
+        except TypeError:
+            return getter()
+    from hub.quorum import compute_swarm_sizing
+
+    return compute_swarm_sizing(mode, nodes, tasks)  # type: ignore[arg-type]
+
+
+def _vote_flag(task: TaskRecord, key: str) -> bool:
+    return bool(task.vote_summary and task.vote_summary.get(key))
+
+
+def _current_round_verifications(
+    db: SwarmDB, conn: sqlite3.Connection, task: TaskRecord, now_dt
+) -> list[TaskVerificationRecord]:
+    """Current-round verifications, dropping expired 'leased' rows (reclaim normally deletes them)."""
+    rows = [v for v in task.verifications if v.review_round == task.review_round]
+    if not rows:
+        lister = getattr(db, "list_task_verifications", None)
+        if lister is not None:
+            try:
+                rows = lister(task.id, task.review_round, conn)
+            except TypeError:
+                try:
+                    rows = lister(task.id, task.review_round)
+                except Exception:
+                    rows = []
+            except Exception:
+                rows = []
+    return [
+        v
+        for v in rows
+        if not (
+            v.verdict == "leased"
+            and v.lease_expires_at
+            and parse_iso(v.lease_expires_at) < now_dt
+        )
+    ]
+
+
+def _has_verifications_table(conn: sqlite3.Connection) -> bool:
+    row = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_verifications'"
+    ).fetchone()
+    return row is not None
+
+
 def claim_next_work(
     db: SwarmDB,
     agent_id: str,
@@ -147,12 +231,19 @@ def claim_next_work(
         all_nodes = db.list_nodes(conn)
         goal = db.get_active_goal(conn)
         context_dict = {c.key: c.value for c in db.list_context(conn)}
+        collaboration_mode = _collaboration_mode(db, conn)
+        mode_directive = build_mode_directive(collaboration_mode, node.role)  # type: ignore[arg-type]
+        audit_checklist = list(OBSESSIVE_AUDIT_CHECKLIST) if collaboration_mode == "high_precision" else []
 
         if node.status == "quota_exhausted":
             return NextWorkResponse(
                 agent_id=agent_id,
                 role=node.role,
                 routing_policy=policy,
+                collaboration_mode=collaboration_mode,  # type: ignore[arg-type]
+                mode_directive=mode_directive,
+                audit_checklist=audit_checklist,
+                swarm_sizing=_swarm_sizing(db, conn, collaboration_mode, all_nodes, []),
                 actionable=False,
                 reason="quota_exhausted",
                 goal=goal,
@@ -170,8 +261,9 @@ def claim_next_work(
                 "SELECT * FROM tasks WHERE goal_id=? ORDER BY wave ASC, priority DESC, created_at ASC",
                 (goal.id,),
             ).fetchall()
-            goal_tasks = [db._row_to_task(r) for r in trows]
+            goal_tasks = [_to_task(db, r, conn) for r in trows]
         tasks_by_id = {t.id: t for t in goal_tasks}
+        swarm_sizing = _swarm_sizing(db, conn, collaboration_mode, all_nodes, goal_tasks)
 
         claimed_tasks: list[TaskRecord] = []
         newly_claimed_tasks: list[TaskRecord] = []
@@ -203,42 +295,179 @@ def claim_next_work(
             if failed_tasks:
                 reasons.append(f"failed_tasks:{len(failed_tasks)}")
                 claimed_tasks = failed_tasks
-            if len(healthy_verifiers) == 0 and node.status != "draining":
-                pending_reviews = [t for t in goal_tasks if t.status == "review"]
-                if pending_reviews:
-                    review_tasks = pending_reviews
-                    reasons.append(f"review_fallback:{len(pending_reviews)}")
-
-        # ---------- Role: Verifier ----------
-        elif node.role == "verifier":
-            already_held = [
-                t
-                for t in goal_tasks
-                if t.status == "review"
-                and t.reviewer_id == agent_id
-                and (not t.review_lease_expires_at or parse_iso(t.review_lease_expires_at) >= now_dt)
-            ]
             if node.status != "draining":
-                available_reviews = [
+                # Small-pool anti-deadlock fallback: surface review tasks the
+                # online verifier pool cannot cover on its own.
+                pool_score = swarm_sizing.online_verifier_pool_score
+                fallback_reviews = [
                     t
                     for t in goal_tasks
                     if t.status == "review"
                     and (
-                        not t.reviewer_id
-                        or (t.review_lease_expires_at is not None and parse_iso(t.review_lease_expires_at) < now_dt)
+                        len(healthy_verifiers) == 0
+                        or pool_score < t.required_verify_score
+                        or (
+                            collaboration_mode == "high_precision"
+                            and len(healthy_verifiers) < t.min_verify_passes
+                        )
                     )
                 ]
-                available_reviews.sort(key=lambda t: (-t.priority, t.wave, t.created_at))
+                if fallback_reviews:
+                    review_tasks.extend(fallback_reviews)
+                    reasons.append(f"review_fallback:{len(fallback_reviews)}")
+                # Exact weighted-vote ties need a binding coordinator decision.
+                tie_break_tasks = [t for t in goal_tasks if _vote_flag(t, "awaiting_tie_break")]
+                if tie_break_tasks:
+                    seen = {t.id for t in review_tasks}
+                    review_tasks.extend(t for t in tie_break_tasks if t.id not in seen)
+                    reasons.append(f"tie_break_needed:{len(tie_break_tasks)}")
+                # Escalations awaiting coordinator intervention: failed ones are
+                # already in claimed_tasks; surface any others for review too.
+                intervention_tasks = [
+                    t for t in goal_tasks if _vote_flag(t, "awaiting_coordinator_intervention")
+                ]
+                if intervention_tasks:
+                    seen = {t.id for t in review_tasks} | {t.id for t in claimed_tasks}
+                    review_tasks.extend(t for t in intervention_tasks if t.id not in seen)
+                    reasons.append(
+                        f"coordinator_intervention_needed:{len(intervention_tasks)}"
+                    )
 
-                if len(healthy_verifiers) > 1 or node.max_slots > 1 or mode == "single":
-                    cap = 1 if mode == "single" else node.max_slots
-                    want_reviews = max(0, cap - len(already_held))
-                else:
-                    want_reviews = len(available_reviews)
+        # ---------- Role: Verifier ----------
+        elif node.role == "verifier":
+            # Held = unexpired leased verification this round, or legacy
+            # reviewer_id lease (pre-quorum rows / first-lease compat).
+            round_verifs: dict[str, list[TaskVerificationRecord]] = {}
+            already_held: list[TaskRecord] = []
+            for t in goal_tasks:
+                if t.status != "review":
+                    continue
+                verifs = _current_round_verifications(db, conn, t, now_dt)
+                round_verifs[t.id] = verifs
+                holds_lease = any(
+                    v.verifier_id == agent_id and v.verdict == "leased" for v in verifs
+                )
+                legacy_held = t.reviewer_id == agent_id and (
+                    not t.review_lease_expires_at
+                    or parse_iso(t.review_lease_expires_at) >= now_dt
+                )
+                if holds_lease or legacy_held:
+                    already_held.append(t)
 
+            if node.status != "draining":
+                held_ids = {t.id for t in already_held}
+                # Slot cap preserves legacy semantics: single => 1; batch =>
+                # max_slots; auto with a lone max_slots=1 verifier => unlimited
+                # (that verifier drains the whole queue). Held leases count
+                # against the cap. select_parallel_verifiers also checks
+                # active_slots < max_slots, so pass a copy whose active_slots
+                # reflects this router-owned cap instead of the raw count
+                # (which would break the legacy unlimited case).
+                capped = len(healthy_verifiers) > 1 or node.max_slots > 1 or mode == "single"
+                cap = (1 if mode == "single" else node.max_slots) if capped else None
+                want_reviews = (
+                    max(0, cap - len(already_held)) if cap is not None else len(goal_tasks)
+                )
+
+                available_reviews: list[TaskRecord] = []
+                need_by_id: dict[str, int] = {}
+                if want_reviews > 0:
+                    probe = node.model_copy(update={"active_slots": 0})
+                    for t in goal_tasks:
+                        if t.status != "review" or t.id in held_ids:
+                            continue
+                        verifs = round_verifs.get(t.id, [])
+                        if any(v.verifier_id == agent_id for v in verifs):
+                            continue  # already leased/submitted this round
+                        # A submitted reject / hard-gate failure will bounce at
+                        # the barrier; don't pile new leases onto the round.
+                        if any(
+                            v.verdict == "reject"
+                            or v.syntax_ok is False
+                            or v.tests_passed is False
+                            for v in verifs
+                        ):
+                            continue
+                        coverage = verifs
+                        selected = select_parallel_verifiers(
+                            t,
+                            [probe],
+                            coverage,
+                            exclude_coder_id=(
+                                t.assigned_to
+                                if collaboration_mode in ("teamwork", "high_precision")
+                                else None
+                            ),
+                        )
+                        if selected:
+                            covered = sum(
+                                v.verifier_score
+                                for v in coverage
+                                if v.verdict in ("leased", "approve", "approve_with_nits")
+                            )
+                            need_by_id[t.id] = max(0, t.required_verify_score - covered)
+                            available_reviews.append(t)
+                    # Best-fit first: a strong verifier should not waste its
+                    # weight over-covering a nearly-covered task when another
+                    # task still needs its full score (busy-Neon fallback:
+                    # Hydrogen+2xMuse co-lease the uncovered task while a
+                    # Muse completes Neon+Muse=8 on the first). Then strong
+                    # verifiers take highest-requirement tasks, then priority.
+                    available_reviews.sort(
+                        key=lambda t: (
+                            0
+                            if need_by_id.get(t.id, 0) == 0
+                            or need_by_id.get(t.id, 0) >= node.verifier_score
+                            else 1,
+                            -t.required_verify_score,
+                            -t.priority,
+                            t.wave,
+                            t.created_at,
+                        )
+                    )
+
+                has_verif_table = _has_verifications_table(conn)
                 for cand_rev in available_reviews[:want_reviews]:
-                    if claim:
+                    if not claim:
+                        newly_claimed_reviews.append(cand_rev)
+                        continue
+                    inserted = False
+                    if has_verif_table:
+                        # Clear an expired lease row for this verifier so the
+                        # UNIQUE(task, round, verifier) slot can be re-leased.
+                        conn.execute(
+                            """
+                            DELETE FROM task_verifications
+                            WHERE task_id=? AND review_round=? AND verifier_id=?
+                              AND verdict='leased'
+                              AND lease_expires_at IS NOT NULL AND lease_expires_at < ?
+                            """,
+                            (cand_rev.id, cand_rev.review_round, agent_id, now),
+                        )
                         cur = conn.execute(
+                            """
+                            INSERT OR IGNORE INTO task_verifications(
+                                id, task_id, review_round, verifier_id, verifier_score,
+                                verdict, severity, checklist_json, notes, tests_passed,
+                                syntax_ok, lease_expires_at, created_at, updated_at
+                            ) VALUES (?, ?, ?, ?, ?, 'leased', 'none', '{}', NULL, NULL, NULL, ?, ?, ?)
+                            """,
+                            (
+                                short_id("verif"),
+                                cand_rev.id,
+                                cand_rev.review_round,
+                                agent_id,
+                                node.verifier_score,
+                                lease_until,
+                                now,
+                                now,
+                            ),
+                        )
+                        inserted = cur.rowcount > 0
+                    # Legacy compat: first lease in the round claims reviewer_id.
+                    legacy_rowcount = 0
+                    if inserted or not has_verif_table:
+                        legacy_cur = conn.execute(
                             """
                             UPDATE tasks
                             SET reviewer_id=?, review_lease_expires_at=?, updated_at=?
@@ -247,14 +476,18 @@ def claim_next_work(
                             """,
                             (agent_id, lease_until, now, cand_rev.id, now),
                         )
-                        if cur.rowcount > 0:
-                            updated_row = conn.execute("SELECT * FROM tasks WHERE id=?", (cand_rev.id,)).fetchone()
-                            if updated_row:
-                                newly_claimed_reviews.append(db._row_to_task(updated_row))
-                    else:
-                        newly_claimed_reviews.append(cand_rev)
+                        legacy_rowcount = legacy_cur.rowcount
+                    if inserted or (not has_verif_table and legacy_rowcount > 0):
+                        updated_row = conn.execute(
+                            "SELECT * FROM tasks WHERE id=?", (cand_rev.id,)
+                        ).fetchone()
+                        if updated_row:
+                            newly_claimed_reviews.append(_to_task(db, updated_row, conn))
 
-            review_tasks = already_held + newly_claimed_reviews
+            review_tasks = [
+                redact_blind_verifications(t, agent_id)
+                for t in already_held + newly_claimed_reviews
+            ]
             if review_tasks:
                 reasons.append(f"review_queue:{len(review_tasks)}")
 
@@ -263,7 +496,11 @@ def claim_next_work(
             own_failed = [
                 t
                 for t in goal_tasks
-                if t.status == "failed" and t.assigned_to == agent_id and t.attempt_count < t.max_retries
+                if t.status == "failed"
+                and t.assigned_to == agent_id
+                and t.attempt_count < t.max_retries
+                and not _vote_flag(t, "awaiting_coordinator_intervention")
+                and not _vote_flag(t, "awaiting_tie_break")
             ]
             if own_failed:
                 reasons.append(f"fix_requested:{len(own_failed)}")
@@ -282,24 +519,42 @@ def claim_next_work(
                 locked_paths = _locked_paths_for_other_agents(conn, agent_id)
                 batch_paths: list[str] = []
 
-                candidates: list[tuple[int, TaskRecord]] = []
+                # swarm = flat mesh (deps + owned_paths locks only, no wave
+                # gate); teamwork/high_precision = strict wave gate.
+                wave_gate = collaboration_mode in ("teamwork", "high_precision")
+                candidates: list[tuple[int, bool, TaskRecord]] = []
                 for t in goal_tasks:
                     if t.status != "pending":
                         continue
                     if t.attempt_count >= t.max_retries:
                         continue
-                    if active_wave is not None and t.wave > active_wave:
+                    if _vote_flag(t, "awaiting_coordinator_intervention") or _vote_flag(
+                        t, "awaiting_tie_break"
+                    ):
+                        continue  # blocked until the coordinator acts
+                    if wave_gate and active_wave is not None and t.wave > active_wave:
                         continue
                     if not _deps_satisfied(t, tasks_by_id):
                         continue
                     eligible, score = _task_matches_policy(t, node, policy, all_nodes)
                     if eligible:
-                        candidates.append((score, t))
+                        # Retry preference: the previous coder (who holds the
+                        # context from the rejected round) is strongly boosted
+                        # to the front. Boost only — policy eligibility, deps,
+                        # wave gate and path locks still apply, so a previous
+                        # coder who is no longer eligible never force-claims.
+                        is_previous = bool(
+                            t.vote_summary
+                            and t.vote_summary.get("previous_coder") == agent_id
+                        )
+                        candidates.append((score, is_previous, t))
 
-                # Highest explicit priority first, then policy score, then FIFO
-                candidates.sort(key=lambda pair: (-pair[1].priority, -pair[0], pair[1].created_at))
+                # Previous coder first, then explicit priority, policy score, FIFO
+                candidates.sort(
+                    key=lambda c: (not c[1], -c[2].priority, -c[0], c[2].created_at)
+                )
 
-                for _, cand in candidates:
+                for _, _, cand in candidates:
                     if len(newly_claimed_tasks) >= want_count:
                         break
                     if paths_overlap(cand.owned_paths, locked_paths) or paths_overlap(cand.owned_paths, batch_paths):
@@ -322,7 +577,7 @@ def claim_next_work(
                         if cur.rowcount > 0:
                             updated_row = conn.execute("SELECT * FROM tasks WHERE id=?", (cand.id,)).fetchone()
                             if updated_row:
-                                newly_claimed_tasks.append(db._row_to_task(updated_row))
+                                newly_claimed_tasks.append(_to_task(db, updated_row, conn))
                     else:
                         newly_claimed_tasks.append(cand)
                     batch_paths.extend(cand.owned_paths)
@@ -396,6 +651,10 @@ def claim_next_work(
         agent_id=agent_id,
         role=node.role,
         routing_policy=policy,
+        collaboration_mode=collaboration_mode,  # type: ignore[arg-type]
+        mode_directive=mode_directive,
+        audit_checklist=audit_checklist,
+        swarm_sizing=swarm_sizing,
         actionable=actionable,
         reason=", ".join(reasons) if reasons else "idle",
         delivery_id=delivery_id,

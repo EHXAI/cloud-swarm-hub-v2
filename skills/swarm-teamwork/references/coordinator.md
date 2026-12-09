@@ -39,3 +39,45 @@ Submit tasks using `swarm_client.py tasks-create`:
 - **Multi-verifier**: review tasks are atomically leased across all
   healthy verifiers; as coordinator you are the fallback verifier when
   none is online, so waves never deadlock.
+
+## Collaboration Modes & Weighted Quorum
+Set the real backend engine for the whole swarm (scheduling, wave gate,
+verification rules — not a cosmetic filter):
+```bash
+python3 skills/swarm-teamwork/scripts/swarm_client.py mode --set swarm
+python3 skills/swarm-teamwork/scripts/swarm_client.py mode --set teamwork
+python3 skills/swarm-teamwork/scripts/swarm_client.py mode --set high_precision
+```
+- `swarm`: flat maximum-throughput mesh, no wave gate, verify 2 pts/1 pass.
+- `teamwork`: Wave N+1 locked until Wave N is `done`, handoff summaries
+  required, no coder self-approval; verify low 2 / medium 4 / high 6.
+- `high_precision` («دقت زیاد»): blind double-verification + weighted
+  quorum (low 4 / medium 6 / high 8, ≥2 passes) and an obsessive audit
+  checklist. Watch `swarm_sizing` in `state` (recommended coders/
+  verifiers, online pool score, pending demand, bottleneck warning) and
+  spawn verifiers until the pool covers demand.
+
+Verifier weights: `neon`=6, `hydrogen`=4, Antigravity unspecified=5,
+Claude/Gemini/GPT high=5/medium=3, Muse=2. Set or fix them with
+`register --model neon|hydrogen|muse --verifier-score 1..20` and
+`node-update --agent <id> [--model <m>] [--verifier-score <s>]
+[--role <r>] [--tier <t>] [--max-slots <n>]`. Muse nodes can auto-scale
+into `verifier`; if the online pool score is below a task's target (or
+`high_precision` has <2 verifiers) the task surfaces to you as
+`review_fallback` — verify it yourself or add verifiers, never deadlock.
+
+Verifiers submit `task-verify --id <tid> --verifier <id> --verdict
+approve|approve_with_nits|reject --notes ... --tests-passed true|false
+--syntax-ok true|false` under a blind barrier (peer notes hidden until
+submission, wait-for-all aggregation). Escalation is bounded:
+3 coder reject cycles → 2 coordinator interventions → final weighted
+vote, with a Hard Objective Gate (any `syntax_ok=false` or
+`tests_passed=false` = terminal `failed`). When a task escalates to you,
+clarify the contract / reassign / adjust criteria
+(`task-update --id <tid> --status pending --required-score <n>
+--min-passes <n> --criteria "..."`) and reopen it. On an exact weighted
+tie you get one binding tie-break:
+```bash
+python3 skills/swarm-teamwork/scripts/swarm_client.py task-update \
+  --id "<task.id>" --tie-break done|failed --coordinator "${SWARM_AGENT_ID}"
+```

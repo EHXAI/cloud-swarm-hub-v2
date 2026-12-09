@@ -24,6 +24,7 @@ from hub.mcp_server import handle_mcp_request
 from hub.models import (
     BoardMessageCreateRequest,
     BundleSubmissionRequest,
+    CollaborationModeUpdateRequest,
     ContextEntryRequest,
     DeliveryAckRequest,
     GoalCreateRequest,
@@ -31,11 +32,13 @@ from hub.models import (
     JoinPromptRequest,
     JoinPromptResponse,
     NodeRegisterRequest,
+    NodeUpdateRequest,
     PolicyUpdateRequest,
     QuotaExhaustedRequest,
     RoleSwapRequest,
     TaskBulkCreateRequest,
     TaskUpdateRequest,
+    TaskVerifyRequest,
 )
 from hub.router import claim_next_work, handle_quota_exhausted
 
@@ -204,12 +207,17 @@ def _build_join_prompt(req: JoinPromptRequest, cfg: HubConfig) -> JoinPromptResp
 
     tier = req.tier or ("fast" if req.provider == "muse" else "high")
     max_slots_arg = f" --max-slots {req.max_slots}" if req.max_slots is not None else ""
+    model_arg = f" --model {req.model_name}" if req.model_name else ""
+    verifier_score_arg = (
+        f" --verifier-score {req.verifier_score}" if req.verifier_score is not None else ""
+    )
+    model_score_args = f"{model_arg}{verifier_score_arg}"
 
     if req.provider == "muse":
         slots = req.max_slots if req.max_slots is not None else 1
         cli_snippet = (
             f"python3 skills/swarm-teamwork/scripts/swarm_client.py register "
-            f"--id {req.agent_id} --provider muse --tier {tier} --role {req.role} --max-slots {slots}"
+            f"--id {req.agent_id} --provider muse --tier {tier} --role {req.role} --max-slots {slots}{model_score_args}"
         )
         prompt = (
             "Join the Cloud Swarm Hub as a full-feature Coder using the `swarm-teamwork` skill, and run in a persistent autonomous loop.\n\n"
@@ -227,7 +235,7 @@ def _build_join_prompt(req: JoinPromptRequest, cfg: HubConfig) -> JoinPromptResp
     elif req.provider in ("claude", "gpt", "custom"):
         cli_snippet = (
             f"python3 skills/swarm-teamwork/scripts/swarm_client.py register "
-            f"--id {req.agent_id} --provider {req.provider} --tier {tier} --role {req.role}{max_slots_arg}"
+            f"--id {req.agent_id} --provider {req.provider} --tier {tier} --role {req.role}{max_slots_arg}{model_score_args}"
         )
         prompt = (
             "Connect to the `cloud-swarm-hub` MCP server (or CLI via Locked SSH-RPC) using the `swarm-teamwork` skill.\n"
@@ -239,7 +247,7 @@ def _build_join_prompt(req: JoinPromptRequest, cfg: HubConfig) -> JoinPromptResp
     else:
         cli_snippet = (
             f"python3 skills/swarm-teamwork/scripts/swarm_client.py register "
-            f"--id {req.agent_id} --provider {req.provider} --tier {tier} --role {req.role}{max_slots_arg}"
+            f"--id {req.agent_id} --provider {req.provider} --tier {tier} --role {req.role}{max_slots_arg}{model_score_args}"
         )
         prompt = (
             "/goal\n"
@@ -314,6 +322,8 @@ def create_app(config: HubConfig | None = None) -> FastAPI:
         return {
             "version": broker.version,
             "routing_policy": db.get_routing_policy(),
+            "collaboration_mode": db.get_collaboration_mode(),
+            "swarm_sizing": db.get_swarm_sizing().model_dump(),
             "repo_configured": repo_configured,
             "repo_info": _cached_repo_info(),
             "goals": [g.model_dump() for g in db.list_goals()],
@@ -434,6 +444,7 @@ def create_app(config: HubConfig | None = None) -> FastAPI:
             "status": "ok",
             "version": "2.0.0",
             "routing_policy": db.get_routing_policy(),
+            "collaboration_mode": db.get_collaboration_mode(),
             "repo_configured": git_sync.is_configured(),
         }
 
@@ -516,6 +527,20 @@ def create_app(config: HubConfig | None = None) -> FastAPI:
         )
         return {"routing_policy": policy}
 
+    @app.patch("/api/collaboration-mode", dependencies=[Depends(require_auth)])
+    async def update_collaboration_mode(req: CollaborationModeUpdateRequest) -> dict[str, Any]:
+        try:
+            mode = await asyncio.to_thread(db.set_collaboration_mode, req.collaboration_mode)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        await broker.broadcast(
+            "collaboration_mode_updated",
+            await asyncio.to_thread(build_state_snapshot),
+            targets={"coordinator", "coder", "verifier"},
+        )
+        sizing = await asyncio.to_thread(db.get_swarm_sizing)
+        return {"collaboration_mode": mode, "swarm_sizing": sizing.model_dump()}
+
     # ---------- Goals ----------
     @app.post("/api/goals", dependencies=[Depends(require_auth)])
     async def create_goal(req: GoalCreateRequest) -> dict[str, Any]:
@@ -559,6 +584,29 @@ def create_app(config: HubConfig | None = None) -> FastAPI:
     async def list_nodes() -> list[dict[str, Any]]:
         nodes = await asyncio.to_thread(db.list_nodes)
         return [n.model_dump() for n in nodes]
+
+    @app.patch("/api/nodes/{node_id}", dependencies=[Depends(require_auth)])
+    async def update_node(node_id: str, req: NodeUpdateRequest) -> dict[str, Any]:
+        try:
+            node = await asyncio.to_thread(
+                db.update_node,
+                node_id=node_id,
+                model_name=req.model_name,
+                verifier_score=req.verifier_score,
+                role=req.role,
+                tier=req.tier,
+                max_slots=req.max_slots,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if not node:
+            raise HTTPException(status_code=404, detail="Node not found.")
+        await broker.broadcast(
+            "node_updated",
+            await asyncio.to_thread(build_state_snapshot),
+            targets={node_id, "coordinator", "verifier"},
+        )
+        return node.model_dump()
 
     @app.delete("/api/nodes/{node_id}", dependencies=[Depends(require_auth)])
     async def delete_node(node_id: str) -> dict[str, bool]:
@@ -657,16 +705,25 @@ def create_app(config: HubConfig | None = None) -> FastAPI:
 
     @app.patch("/api/tasks/{task_id}", dependencies=[Depends(require_auth)])
     async def update_task(task_id: str, req: TaskUpdateRequest) -> dict[str, Any]:
-        updated = await asyncio.to_thread(
-            db.update_task,
-            task_id=task_id,
-            status=req.status,
-            branch_name=req.branch_name,
-            result_summary=req.result_summary,
-            feedback=req.feedback,
-            assigned_to=req.assigned_to,
-            reviewer_id=req.reviewer_id,
-        )
+        try:
+            updated = await asyncio.to_thread(
+                db.update_task,
+                task_id=task_id,
+                status=req.status,
+                branch_name=req.branch_name,
+                result_summary=req.result_summary,
+                feedback=req.feedback,
+                assigned_to=req.assigned_to,
+                reviewer_id=req.reviewer_id,
+                acceptance_criteria=req.acceptance_criteria,
+                required_verify_score=req.required_verify_score,
+                min_verify_passes=req.min_verify_passes,
+                resolution_mode=req.resolution_mode,
+                tie_break_verdict=req.tie_break_verdict,
+                coordinator_id=req.coordinator_id,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         if not updated:
             raise HTTPException(status_code=404, detail="Task not found.")
 
@@ -686,6 +743,30 @@ def create_app(config: HubConfig | None = None) -> FastAPI:
 
         await broker.broadcast("task_updated", await asyncio.to_thread(build_state_snapshot), targets=targets)
         return updated.model_dump()
+
+    @app.post("/api/tasks/{task_id}/verify", dependencies=[Depends(require_auth)])
+    async def verify_task(task_id: str, req: TaskVerifyRequest) -> dict[str, Any]:
+        try:
+            result = await asyncio.to_thread(db.submit_task_verification, task_id, req)
+        except ValueError as exc:
+            msg = str(exc)
+            code = 404 if "not found" in msg.lower() else 400
+            raise HTTPException(status_code=code, detail=msg) from exc
+
+        def _dump(value: Any) -> Any:
+            return value.model_dump() if hasattr(value, "model_dump") else value
+
+        wake_targets = result.get("wake_targets") or ["coordinator", "verifier"]
+        await broker.broadcast(
+            "task_verified",
+            await asyncio.to_thread(build_state_snapshot),
+            targets=set(wake_targets),
+        )
+        return {
+            "task": _dump(result["task"]),
+            "verification": _dump(result["verification"]),
+            "evaluation": _dump(result["evaluation"]),
+        }
 
     @app.delete("/api/tasks/{task_id}", dependencies=[Depends(require_auth)])
     async def delete_task(task_id: str) -> dict[str, bool]:

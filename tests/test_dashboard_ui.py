@@ -14,6 +14,8 @@ ROOT = Path(__file__).resolve().parents[1]
 HTML = (ROOT / "dashboard" / "index.html").read_text(encoding="utf-8")
 CSS = (ROOT / "dashboard" / "styles.css").read_text(encoding="utf-8")
 JS = (ROOT / "dashboard" / "app.js").read_text(encoding="utf-8")
+GEMINI_JS = (ROOT / "dashboard" / "gemini_studio.js").read_text(encoding="utf-8")
+PIPELINE_JS = (ROOT / "dashboard" / "pipeline_studio.js").read_text(encoding="utf-8")
 
 
 def test_node_syntax_check():
@@ -28,11 +30,18 @@ def test_node_syntax_check():
 
 
 def test_view_tabs_present():
-    for view in ("overview", "swarm", "teamwork"):
+    for view in ("overview", "swarm", "teamwork", "high_precision"):
         assert f'data-view-target="{view}"' in HTML
     assert ">SWARM<" in HTML and ">TEAMWORK<" in HTML
+    assert 'data-i18n="viewHighPrecision"' in HTML
+    assert "دقت زیاد" in JS  # Persian High Precision label
     assert 'role="tablist"' in HTML
     assert '<body data-view="overview">' in HTML
+    # Mode tabs drive the real backend engine + live banner.
+    assert 'id="mode-engine-banner"' in HTML
+    assert "/api/collaboration-mode" in JS
+    assert "switchCollaborationMode" in JS
+    assert "renderModeEngineBanner" in JS
 
 
 def test_swarm_and_teamwork_panels_present():
@@ -40,6 +49,26 @@ def test_swarm_and_teamwork_panels_present():
     assert 'id="swarm-topology"' in HTML
     assert 'id="teamwork-summary-panel"' in HTML
     assert 'id="teamwork-summary"' in HTML
+    # TEAMWORK SVG pipeline + High Precision studio hosts.
+    assert 'id="teamwork-pipeline-root"' in HTML
+    assert 'id="high-precision-panel"' in HTML
+    assert 'id="high-precision-root"' in HTML
+    assert '<script src="/static/pipeline_studio.js"></script>' in HTML
+    assert HTML.index("pipeline_studio.js") < HTML.index("/static/app.js")
+    assert "SwarmPipelineStudio" in JS
+    assert "renderTeamworkPipeline" in JS
+    assert "renderHighPrecisionStudio" in JS
+    assert "direction:ltr" in PIPELINE_JS
+    assert "unicode-bidi:isolate" in PIPELINE_JS
+
+
+def test_clean_composer_no_mode_tags():
+    assert 'data-composer-insert="/swarm "' not in HTML
+    assert 'data-composer-insert="/teamwork "' not in HTML
+    for src, name in ((HTML, "index.html"), (JS, "app.js"),
+                      (GEMINI_JS, "gemini_studio.js")):
+        assert "[SWARM]" not in src, name
+        assert "[TEAMWORK]" not in src, name
 
 
 def test_tab_wiring_and_persistence():
@@ -50,7 +79,7 @@ def test_tab_wiring_and_persistence():
     assert "aria-selected" in JS
     assert "cloud_swarm_view" in JS  # view survives reload
     # Invalid values fall back to overview instead of a blank page.
-    assert '["overview", "swarm", "teamwork"].includes(view)' in JS
+    assert '["overview", "swarm", "teamwork", "high_precision"].includes(view)' in JS
 
 
 def test_views_render_from_live_state():
@@ -101,7 +130,9 @@ def test_existing_controls_and_ids_preserved():
 
 
 def test_no_external_assets():
-    for src, name in ((HTML, "index.html"), (CSS, "styles.css"), (JS, "app.js")):
+    for src, name in ((HTML, "index.html"), (CSS, "styles.css"), (JS, "app.js"),
+                      (GEMINI_JS, "gemini_studio.js"),
+                      (PIPELINE_JS, "pipeline_studio.js")):
         assert "http://" not in src, name
         assert "https://" not in src, name
         assert "fonts.googleapis" not in src, name
@@ -112,7 +143,8 @@ def test_no_external_assets():
 
 
 def test_bilingual_view_labels():
-    for key in ("viewOverview", "swarmTopologySub", "teamworkSummarySub",
+    for key in ("viewOverview", "viewHighPrecision", "hpSubtitle",
+                "swarmTopologySub", "teamworkSummarySub",
                 "roleCoordinator", "twGoal", "twTasksByStatus"):
         assert JS.count(f"{key}:") >= 2, f"{key} must exist in en and fa"
     assert 'data-i18n="viewOverview"' in HTML
@@ -123,6 +155,10 @@ def test_bilingual_view_labels():
 def test_view_css_rules():
     assert 'body[data-view="swarm"] #swarm-topology-panel' in CSS
     assert 'body[data-view="teamwork"] #teamwork-summary-panel' in CSS
+    assert 'body[data-view="high_precision"] #high-precision-panel' in CSS
+    assert ".mode-engine-banner" in CSS
+    assert "#teamwork-pipeline-svg" in CSS
+    assert "#quorum-graph-svg" in CSS
     assert ".view-tab.active" in CSS
     assert ".topo-coordinator" in CSS and ".topo-offline" in CSS
     assert "prefers-color-scheme: light" in CSS  # light + dark friendly

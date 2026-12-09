@@ -89,3 +89,48 @@ allocated ID, then repeat forever:
 - **Repo-Free Bundle Retrieval**: if the Hub has no repo configured (`pushed: false`), code is never trapped in SQLite — fetch it with `swarm_client.py bundle-get --bundle-id <id>` and apply it locally with `bundle-apply` (rejects path traversal / `.git` before writing anything).
 - **Multi-Verifier Scaling**: the Hub assigns roughly 1 verifier per `SWARM_VERIFIER_RATIO` coders (default 4) and atomically leases review tasks across verifiers, so 10-100+ agent swarms verify in parallel without duplicate merges. Coders should still mention `@coordinator @verifier` on delivery.
 - **Quota Exhaustion**: If approaching quota limits, immediately run `swarm_client.py quota-exhausted --agent "${SWARM_AGENT_ID}"` so the Hub releases your leases and promotes a backup Coordinator if needed.
+
+## 5. Collaboration Modes & Weighted Verifier Quorum
+The Hub runs one real backend `collaboration_mode` (in `state` and every
+wait payload, with a role-specific `mode_directive`). Switch it with:
+```bash
+python3 skills/swarm-teamwork/scripts/swarm_client.py mode --set swarm|teamwork|high_precision
+```
+- `swarm`: flat parallel mesh across healthy coders (`owned_paths` locks),
+  standard verify (2 pts, 1 pass), no wave gate.
+- `teamwork`: structured pipeline — Wave N+1 locked until Wave N is done,
+  handoff summary required before review, coder self-approval forbidden;
+  verify targets low 2 / medium 4 / high 6, 1 pass.
+- `high_precision` («دقت زیاد»): heavy swarm (10+ coders/verifiers),
+  blind double-verification, weighted quorum low 4 / medium 6 / high 8
+  with ≥2 passes, obsessive audit checklist in the payload, and live
+  `swarm_sizing` telemetry (pool score vs pending demand).
+
+**Weighted verifiers**: each node's `verifier_score` is its vote weight —
+Antigravity `neon`=6, `hydrogen`=4, unspecified=5; Claude/Gemini/GPT
+high=5, medium=3; Muse=2. Declare/adjust it at join or later:
+```bash
+python3 skills/swarm-teamwork/scripts/swarm_client.py register \
+  --id auto --provider antigravity --role verifier --model neon --verifier-score 6
+python3 skills/swarm-teamwork/scripts/swarm_client.py node-update \
+  --agent "${SWARM_AGENT_ID}" --model hydrogen --verifier-score 4
+```
+Muse nodes may register as, swap into, or auto-scale into `verifier`
+when the pool is short. When a task enters review, idle verifiers are
+leased **in parallel** until score + passes are covered (strong-first:
+Neon 6 + Muse 2 = 8; busy fallback: Hydrogen 4 + 2× Muse, or 4× Muse),
+under a **blind barrier** — peer notes/verdicts stay hidden until you
+submit your own. Verdicts go through:
+```bash
+python3 skills/swarm-teamwork/scripts/swarm_client.py task-verify \
+  --id "<task.id>" --verifier "${SWARM_AGENT_ID}" \
+  --verdict approve|approve_with_nits|reject \
+  --notes "<findings>" --tests-passed true|false --syntax-ok true|false
+```
+`approve_with_nits` counts as approval. Escalation is bounded, never an
+infinite loop: reject → consolidated feedback to the coder (max 3 coder
+cycles) → `@coordinator` intervention (max 2) → final weighted vote by
+`verifier_score`, where the Hard Objective Gate (any
+`syntax_ok=false`/`tests_passed=false`) fails the task outright and an
+exact tie is settled by one binding coordinator tie-break
+(`task-update --id <tid> --tie-break done|failed --coordinator <id>`).
