@@ -1,6 +1,6 @@
 # Prompt 00 — Step 1: Full VPS Auto-Bootstrap — Cloud Swarm Hub + Swarm Cinema Architecture v5 (Zero Key Attachment Needed for Agents!)
 
-Attach your VPS admin SSH key (`id_ed25519`) **ONLY ONCE** here to bootstrap the VPS (plus `cloud-swarm-hub-v2-cinema-v5.zip` if installing from the local zip before pushing to GitHub), edit ONLY the top `INPUTS` block, and send.
+Attach your VPS admin SSH key (`id_ed25519`) **ONLY ONCE** here to bootstrap the VPS (optionally attach a local zip archive and set `HUB_ZIP_FILE` to override GitHub), edit ONLY the top `INPUTS` block, and send.
 The agent will install/upgrade **Cloud Swarm Hub + Swarm Cinema Architecture v5**, auto-generate a strong random SSH password strictly for the locked `swarm` user (enabling `PasswordAuthentication yes` + `ForceCommand` ONLY via `Match User swarm` with high-concurrency OpenSSH limits for 50–100+ parallel agents), verify zero-VPS rendering & v5 budget/control endpoints live, and print ready-to-paste `--id auto` **password-based** prompts for all your Antigravity/Gemini, Muse (coding + cinema), and MCP tabs.
 
 ```text
@@ -10,9 +10,9 @@ VPS_ADMIN_USER: <YOUR_VPS_SSH_USER>
 SSH_KEY_FILE: id_ed25519
 DASHBOARD_PORT: 80
 CODING_POLICY: save_ag
-HUB_ZIP_FILE: cloud-swarm-hub-v2-cinema-v5.zip
+HUB_ZIP_FILE: ""
 HUB_REPO_URL: https://github.com/EHXAI/cloud-swarm-hub-v2.git
-HUB_BRANCH: feat/cinema-architecture-v5
+HUB_BRANCH: main
 TARGET_REPO_URL: ""
 ACCOUNT_TAG: default
 ACCOUNT_MAX_VIDEO_ATTEMPTS_24H: 1
@@ -27,7 +27,7 @@ Fully bootstrap/upgrade, harden, and verify **Cloud Swarm Hub + Swarm Cinema Arc
 
 2. **Install / Upgrade Cloud Swarm Hub + Cinema v5 + High-Concurrency SSH Hardening**:
    - Source selection:
-     - If `${HUB_ZIP_FILE}` is attached/present locally, unpack it and upload its extracted codebase to `/tmp/cloud-swarm-hub-v2` on the VPS.
+     - If `${HUB_ZIP_FILE}` is non-empty and attached/present locally, unpack it and upload its extracted codebase to `/tmp/cloud-swarm-hub-v2` on the VPS.
      - Otherwise, clone `${HUB_REPO_URL}` (branch `${HUB_BRANCH}`, falling back to `main`) and upload to `/tmp/cloud-swarm-hub-v2` on the VPS.
    - Run on the VPS:
      - If `TARGET_REPO_URL` is empty:

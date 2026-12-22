@@ -169,6 +169,8 @@ python3 scripts/install_skills.py --target /path/to/your-target-project
 2. **تب دوم و سوم Antigravity (`ag-2`, `ag-3` — کدنویس و بازرس):** [`prompts/02_antigravity_coder_verifier.md`](prompts/02_antigravity_coder_verifier.md)
 3. **تب‌ها یا زمان‌بندهای Muse AI (`muse-1`, `muse-2` — کدنویس‌های کامل موازی):** [`prompts/03_muse_full_coder.md`](prompts/03_muse_full_coder.md)
 4. **اتصال Claude / Cursor / هر ابزار MCP (اختیاری):** [`prompts/04_mcp_claude_cursor.md`](prompts/04_mcp_claude_cursor.md)
+5. **کارگردان و بازرس تصویری Cinema v5 (Antigravity / Gemini):** [`prompts/05_gemini_cinema_director.md`](prompts/05_gemini_cinema_director.md)
+6. **ورکر ابری ویدیو و رندر Cinema v5 (Muse AI):** [`prompts/06_muse_cinema_worker.md`](prompts/06_muse_cinema_worker.md)
 
 ---
 
