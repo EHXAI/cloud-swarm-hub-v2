@@ -19,7 +19,9 @@ from hub.models import (
     BundleDetailRecord,
     BundleFile,
     BundleRecord,
+    CINEMA_GENERATION_BUDGET_POLICIES,
     CINEMA_MAX_GENERATIVE_TAKES,
+    CINEMA_MAX_SINGLE_CLIP_SECONDS,
     CINEMA_TASK_KINDS,
     CINEMA_TIER_POLICIES,
     CollaborationMode,
@@ -418,10 +420,116 @@ CREATE TABLE IF NOT EXISTS cinema_tokens (
     id TEXT PRIMARY KEY,
     owner_id TEXT NOT NULL,
     label TEXT NOT NULL,
+    max_generation_budget TEXT NOT NULL DEFAULT 'economy',
     token_hash TEXT UNIQUE NOT NULL,
     token_preview TEXT NOT NULL,
     revoked INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS cinema_account_budgets (
+    account_tag TEXT PRIMARY KEY,
+    max_attempts INTEGER,
+    window_seconds INTEGER NOT NULL DEFAULT 86400,
+    max_requested_seconds REAL,
+    chat_policy TEXT NOT NULL DEFAULT 'strict',
+    updated_by TEXT NOT NULL DEFAULT 'owner',
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS cinema_take_attempts (
+    id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL,
+    shot_id TEXT,
+    revision_id TEXT,
+    account_tag TEXT NOT NULL DEFAULT 'default',
+    node_id TEXT,
+    operation_type TEXT NOT NULL DEFAULT 'generate',
+    control_path TEXT NOT NULL DEFAULT 'controlled',
+    requested_seconds REAL NOT NULL DEFAULT 0.0,
+    delivered_seconds REAL,
+    input_video_seconds REAL NOT NULL DEFAULT 0.0,
+    permit_token_hash TEXT,
+    permit_consumed INTEGER NOT NULL DEFAULT 0,
+    permit_consumed_at TEXT,
+    provider_job_id TEXT,
+    chat_message_id TEXT,
+    internal_execution_count INTEGER,
+    status TEXT NOT NULL DEFAULT 'reserved',
+    provider_refunded INTEGER NOT NULL DEFAULT 0,
+    refund_note TEXT,
+    reconciled INTEGER NOT NULL DEFAULT 0,
+    reconciled_by TEXT,
+    reconciled_notes TEXT,
+    asset_id TEXT,
+    asset_sha256 TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS cinema_timeline_segments (
+    id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL,
+    revision_id TEXT NOT NULL,
+    seq_index INTEGER NOT NULL DEFAULT 1,
+    title TEXT NOT NULL,
+    segment_type TEXT NOT NULL DEFAULT 'generative_cut',
+    timeline_start_sec REAL NOT NULL DEFAULT 0.0,
+    timeline_end_sec REAL NOT NULL DEFAULT 6.0,
+    source_shot_id TEXT,
+    source_take_id TEXT,
+    source_asset_id TEXT,
+    source_in_sec REAL NOT NULL DEFAULT 0.0,
+    source_out_sec REAL NOT NULL DEFAULT 0.0,
+    crop_transform_json TEXT,
+    editable_layer_key TEXT,
+    reused_from_archive INTEGER NOT NULL DEFAULT 0,
+    audio_source TEXT NOT NULL DEFAULT 'original',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS cinema_editable_layers (
+    id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL,
+    revision_id TEXT NOT NULL,
+    layer_key TEXT NOT NULL,
+    layer_type TEXT NOT NULL DEFAULT 'text',
+    content_json TEXT NOT NULL DEFAULT '{}',
+    code_asset_id TEXT,
+    dependency_versions_json TEXT NOT NULL DEFAULT '{}',
+    font_versions_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS cinema_chat_messages (
+    id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL,
+    shot_id TEXT,
+    take_attempt_id TEXT,
+    account_tag TEXT NOT NULL DEFAULT 'default',
+    node_id TEXT,
+    prompt_text TEXT NOT NULL,
+    returned_asset_id TEXT,
+    internal_execution_count INTEGER,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS cinema_usage_observations (
+    id TEXT PRIMARY KEY,
+    account_tag TEXT NOT NULL DEFAULT 'default',
+    project_id TEXT,
+    take_attempt_id TEXT,
+    phase TEXT NOT NULL DEFAULT 'standalone',
+    window_type TEXT NOT NULL DEFAULT 'unknown',
+    indicator_value REAL,
+    indicator_unit TEXT,
+    concurrent_usage_detected INTEGER NOT NULL DEFAULT 0,
+    counter_updated INTEGER,
+    attributed_delta REAL,
+    raw_output TEXT,
+    observed_at TEXT NOT NULL
 );
 
 CREATE INDEX IF NOT EXISTS idx_tasks_goal_status ON tasks(goal_id, status);
@@ -435,6 +543,12 @@ CREATE INDEX IF NOT EXISTS idx_cinema_projects_owner ON cinema_projects(owner_id
 CREATE INDEX IF NOT EXISTS idx_cinema_projects_idem ON cinema_projects(owner_id, idempotency_key);
 CREATE INDEX IF NOT EXISTS idx_cinema_shots_project ON cinema_shots(project_id, seq_index);
 CREATE INDEX IF NOT EXISTS idx_cinema_shots_task ON cinema_shots(task_id);
+CREATE INDEX IF NOT EXISTS idx_cinema_attempts_project ON cinema_take_attempts(project_id, status);
+CREATE INDEX IF NOT EXISTS idx_cinema_attempts_account ON cinema_take_attempts(account_tag, created_at);
+CREATE INDEX IF NOT EXISTS idx_cinema_timeline_project ON cinema_timeline_segments(project_id, seq_index);
+CREATE INDEX IF NOT EXISTS idx_cinema_layers_project ON cinema_editable_layers(project_id, layer_key);
+CREATE INDEX IF NOT EXISTS idx_cinema_chat_project ON cinema_chat_messages(project_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_cinema_usage_account ON cinema_usage_observations(account_tag, observed_at);
 """
 
 NODE_MIGRATION_COLUMNS: list[tuple[str, str]] = [
@@ -450,6 +564,8 @@ NODE_MIGRATION_COLUMNS: list[tuple[str, str]] = [
     ("render_slots", "INTEGER NOT NULL DEFAULT 1"),
     ("video_quota_until", "TEXT"),
     ("execution_env", "TEXT NOT NULL DEFAULT 'cloud'"),
+    ("video_control_mode", "TEXT NOT NULL DEFAULT 'controlled'"),
+    ("chat_policy", "TEXT NOT NULL DEFAULT 'strict'"),
     ("probe_report_json", "TEXT"),
 ]
 
@@ -488,6 +604,26 @@ VERIFICATION_MIGRATION_COLUMNS: list[tuple[str, str]] = [
     ("technical_ok", "INTEGER"),
     ("critical_defect", "INTEGER NOT NULL DEFAULT 0"),
     ("fix_recipe_json", "TEXT"),
+]
+
+CINEMA_PROJECT_MIGRATION_COLUMNS: list[tuple[str, str]] = [
+    ("generation_budget", "TEXT NOT NULL DEFAULT 'economy'"),
+    ("account_tag", "TEXT NOT NULL DEFAULT 'default'"),
+    ("allow_regeneration", "INTEGER NOT NULL DEFAULT 0"),
+    ("allow_uncontrolled_chat", "INTEGER NOT NULL DEFAULT 0"),
+    ("plan_summary_json", "TEXT"),
+]
+
+CINEMA_SHOT_MIGRATION_COLUMNS: list[tuple[str, str]] = [
+    ("render_stage", "TEXT NOT NULL DEFAULT 'final'"),
+    ("operation_type", "TEXT NOT NULL DEFAULT 'generate'"),
+    ("requested_seconds", "REAL NOT NULL DEFAULT 0.0"),
+    ("reused_asset_id", "TEXT"),
+    ("manual_prompt", "TEXT"),
+]
+
+CINEMA_TOKEN_MIGRATION_COLUMNS: list[tuple[str, str]] = [
+    ("max_generation_budget", "TEXT NOT NULL DEFAULT 'economy'"),
 ]
 
 
@@ -542,6 +678,9 @@ class SwarmDB:
                 self._ensure_columns(conn, "goals", GOAL_MIGRATION_COLUMNS)
                 self._ensure_columns(conn, "tasks", TASK_MIGRATION_COLUMNS)
                 self._ensure_columns(conn, "task_verifications", VERIFICATION_MIGRATION_COLUMNS)
+                self._ensure_columns(conn, "cinema_projects", CINEMA_PROJECT_MIGRATION_COLUMNS)
+                self._ensure_columns(conn, "cinema_shots", CINEMA_SHOT_MIGRATION_COLUMNS)
+                self._ensure_columns(conn, "cinema_tokens", CINEMA_TOKEN_MIGRATION_COLUMNS)
                 conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_reviewer ON tasks(reviewer_id, status)")
                 conn.execute(
                     "CREATE INDEX IF NOT EXISTS idx_deliveries_agent_acked ON deliveries(agent_id, acked, expires_at)"
@@ -778,6 +917,16 @@ class SwarmDB:
             active_render_slots=self._count_active_render_slots(conn, row["id"]),
             video_quota_until=row["video_quota_until"] if "video_quota_until" in keys else None,
             execution_env=row["execution_env"] if "execution_env" in keys and row["execution_env"] else "cloud",
+            video_control_mode=(
+                row["video_control_mode"]
+                if "video_control_mode" in keys and row["video_control_mode"]
+                else "controlled"
+            ),
+            chat_policy=(
+                row["chat_policy"]
+                if "chat_policy" in keys and row["chat_policy"]
+                else "strict"
+            ),
             probe_report=probe_report,
             tasks_completed=int(row["tasks_completed"]) if "tasks_completed" in keys else 0,
             tasks_failed=int(row["tasks_failed"]) if "tasks_failed" in keys else 0,
@@ -1044,19 +1193,27 @@ class SwarmDB:
                         meta = parsed
                 except (ValueError, TypeError):
                     meta = {}
-            # Cinema v3 Page 6 & 8: releasing a node must NEVER auto-dispatch a duplicate
-            # generative take when a take_attempt_id is in-flight with unknown outcome.
-            if meta.get("take_attempt_id") and meta.get("take_attempt_status") == "in_flight":
+            # Cinema v5 Page 6 & 11: releasing a node must NEVER auto-dispatch a duplicate
+            # generative take or release its reservation when outcome is uncertain.
+            if meta.get("take_attempt_id") and meta.get("take_attempt_status") in ("reserved", "dispatched", "in_flight"):
                 meta["take_attempt_status"] = "uncertain"
                 meta["waiting_reason"] = "uncertain_take_reconcile"
                 conn.execute(
                     "UPDATE tasks SET lease_expires_at=NULL, cinema_meta_json=?, updated_at=? WHERE id=?",
                     (json.dumps(meta), now, tid),
                 )
+                conn.execute(
+                    """
+                    UPDATE cinema_take_attempts
+                    SET status='uncertain', updated_at=?
+                    WHERE id=? AND status IN ('reserved', 'dispatched', 'in_flight')
+                    """,
+                    (now, meta["take_attempt_id"]),
+                )
                 shot_id = meta.get("shot_id")
                 if shot_id:
                     conn.execute(
-                        "UPDATE cinema_shots SET waiting_reason='uncertain_take_reconcile', updated_at=? WHERE id=?",
+                        "UPDATE cinema_shots SET phase='waiting_for_reconciliation', waiting_reason='uncertain_take_reconcile', updated_at=? WHERE id=?",
                         (now, shot_id),
                     )
                 continue
@@ -1277,6 +1434,8 @@ class SwarmDB:
             video_slots = int(req.video_slots)
             render_slots = int(req.render_slots)
             execution_env = req.execution_env or "cloud"
+            video_control_mode = req.video_control_mode or "controlled"
+            chat_policy = req.chat_policy or "strict"
             existing_model = existing["model_name"] if existing and "model_name" in existing.keys() else None
             model_name = req.model_name if req.model_name is not None else existing_model
             if req.verifier_score is not None:
@@ -1297,6 +1456,7 @@ class SwarmDB:
                     SET name=?, provider=?, tier=?, role=?, transport=?, status='sleeping',
                         max_slots=?, capabilities_json=?, tags_json=?, model_name=?, verifier_score=?,
                         account_tag=?, video_slots=?, render_slots=?, execution_env=?,
+                        video_control_mode=?, chat_policy=?,
                         last_error=NULL, last_seen=?, role_changed_unread=?
                     WHERE id=?
                     """,
@@ -1315,6 +1475,8 @@ class SwarmDB:
                         video_slots,
                         render_slots,
                         execution_env,
+                        video_control_mode,
+                        chat_policy,
                         now,
                         role_changed,
                         node_id,
@@ -1329,8 +1491,9 @@ class SwarmDB:
                         id, name, provider, tier, role, transport, status, max_slots,
                         capabilities_json, tags_json, model_name, verifier_score,
                         account_tag, video_slots, render_slots, execution_env,
+                        video_control_mode, chat_policy,
                         last_seen, created_at, role_changed_unread, last_read_msg_seq
-                    ) VALUES (?, ?, ?, ?, ?, ?, 'sleeping', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, 'sleeping', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
                     """,
                     (
                         node_id,
@@ -1348,6 +1511,8 @@ class SwarmDB:
                         video_slots,
                         render_slots,
                         execution_env,
+                        video_control_mode,
+                        chat_policy,
                         now,
                         now,
                         max_seq,
@@ -1388,6 +1553,8 @@ class SwarmDB:
         video_slots: int | None = None,
         render_slots: int | None = None,
         execution_env: str | None = None,
+        video_control_mode: str | None = None,
+        chat_policy: str | None = None,
     ) -> NodeRecord | None:
         if verifier_score is not None and not (1 <= int(verifier_score) <= 20):
             raise ValueError("verifier_score must be between 1 and 20.")
@@ -1399,11 +1566,16 @@ class SwarmDB:
             raise ValueError(f"Invalid tier '{tier}'.")
         if execution_env is not None and execution_env not in ("cloud", "local", "unknown"):
             raise ValueError(f"Invalid execution_env '{execution_env}'.")
+        if video_control_mode is not None and video_control_mode not in ("controlled", "chat_only", "none"):
+            raise ValueError(f"Invalid video_control_mode '{video_control_mode}'.")
+        if chat_policy is not None and chat_policy not in ("strict", "owner_approved_chat"):
+            raise ValueError(f"Invalid chat_policy '{chat_policy}'.")
         now = iso_now()
         with self.transaction() as conn:
             row = conn.execute("SELECT * FROM nodes WHERE id=?", (node_id,)).fetchone()
             if not row:
                 return None
+            keys = row.keys()
             new_model = model_name if model_name is not None else row["model_name"]
             new_tier = tier if tier is not None else row["tier"]
             if verifier_score is not None:
@@ -1421,6 +1593,16 @@ class SwarmDB:
             new_vslots = int(video_slots) if video_slots is not None else int(row["video_slots"] if row["video_slots"] is not None else 1)
             new_rslots = int(render_slots) if render_slots is not None else int(row["render_slots"] if row["render_slots"] is not None else 1)
             new_env = execution_env if execution_env is not None else (row["execution_env"] or "cloud")
+            new_ctrl = (
+                video_control_mode
+                if video_control_mode is not None
+                else (row["video_control_mode"] if "video_control_mode" in keys and row["video_control_mode"] else "controlled")
+            )
+            new_chat_pol = (
+                chat_policy
+                if chat_policy is not None
+                else (row["chat_policy"] if "chat_policy" in keys and row["chat_policy"] else "strict")
+            )
             role_changed = 1 if new_role != row["role"] else int(row["role_changed_unread"])
             if new_role == "coordinator" and row["role"] != "coordinator":
                 conn.execute(
@@ -1432,7 +1614,8 @@ class SwarmDB:
                 UPDATE nodes
                 SET model_name=?, verifier_score=?, role=?, tier=?, max_slots=?,
                     capabilities_json=?, account_tag=?, video_slots=?, render_slots=?,
-                    execution_env=?, role_changed_unread=?, last_seen=?
+                    execution_env=?, video_control_mode=?, chat_policy=?,
+                    role_changed_unread=?, last_seen=?
                 WHERE id=?
                 """,
                 (
@@ -1446,6 +1629,8 @@ class SwarmDB:
                     new_vslots,
                     new_rslots,
                     new_env,
+                    new_ctrl,
+                    new_chat_pol,
                     role_changed,
                     now,
                     node_id,
@@ -1471,7 +1656,7 @@ class SwarmDB:
     ) -> dict[str, Any]:
         """Pause ONLY generative video_gen for this node's account_tag until cooldown expires.
 
-        Coding tasks and render_slots remain active so the node stays productive (PDF v3 Page 4 & 6).
+        Coding tasks and render_slots remain active so the node stays productive (v5 Page 6 & 9).
         """
         now_dt = utc_now()
         now = now_dt.isoformat()
@@ -1534,7 +1719,7 @@ class SwarmDB:
             }
 
     def record_node_probe(self, node_id: str, probe: dict[str, Any]) -> NodeRecord:
-        """Store verified capability probe report and merge verified capabilities into node."""
+        """Store verified capability probe report (v5 Page 9) and merge verified capabilities into node."""
         now = iso_now()
         with self.transaction() as conn:
             row = conn.execute("SELECT * FROM nodes WHERE id=?", (node_id,)).fetchone()
@@ -1550,6 +1735,15 @@ class SwarmDB:
             if probe.get("persian_font_ok") and "persian_font" not in cap_set:
                 caps.append("persian_font")
                 cap_set.add("persian_font")
+            if probe.get("audio_sample_ok") and "audio_render" not in cap_set:
+                caps.append("audio_render")
+                cap_set.add("audio_render")
+            if probe.get("browser_ok") and "browser" not in cap_set:
+                caps.append("browser")
+                cap_set.add("browser")
+            if probe.get("webgl_ok") and "webgl" not in cap_set:
+                caps.append("webgl")
+                cap_set.add("webgl")
             for extra in probe.get("add_capabilities") or []:
                 ex = str(extra).strip()
                 if ex and ex.lower() not in cap_set:
@@ -2356,6 +2550,299 @@ class SwarmDB:
         with self.read() as rconn:
             return self.get_swarm_sizing(rconn)
 
+    def compute_cinema_budget_status(
+        self,
+        conn: sqlite3.Connection,
+        project_id: str,
+        account_tag: str | None = None,
+        now_dt: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Compute atomic project cap, account rolling-window cap, uncertain_halt, and effective cap (v5 Pages 4-6)."""
+        now_dt = now_dt or utc_now()
+        prow = conn.execute("SELECT * FROM cinema_projects WHERE id=?", (project_id,)).fetchone()
+        if not prow:
+            raise ValueError(f"Cinema project '{project_id}' not found.")
+        pkeys = prow.keys()
+        budget_tier = (
+            str(prow["generation_budget"]).lower()
+            if "generation_budget" in pkeys and prow["generation_budget"]
+            else "economy"
+        )
+        policy = CINEMA_GENERATION_BUDGET_POLICIES.get(budget_tier, CINEMA_GENERATION_BUDGET_POLICIES["economy"])
+        acct = (
+            account_tag
+            or (prow["account_tag"] if "account_tag" in pkeys and prow["account_tag"] else "default")
+            or "default"
+        )
+        allow_regen = bool(prow["allow_regeneration"]) if "allow_regeneration" in pkeys else False
+        allow_chat = bool(prow["allow_uncontrolled_chat"]) if "allow_uncontrolled_chat" in pkeys else False
+
+        proj_rows = conn.execute(
+            "SELECT * FROM cinema_take_attempts WHERE project_id=? AND status != 'released_not_sent'",
+            (project_id,),
+        ).fetchall()
+        proj_used_attempts = len(proj_rows)
+        proj_used_seconds = round(sum(float(r["requested_seconds"] or 0.0) for r in proj_rows), 2)
+        proj_used_regens = sum(1 for r in proj_rows if r["operation_type"] == "regenerate")
+
+        proj_max_attempts = int(policy["max_attempts"])
+        proj_max_seconds = float(policy["max_requested_seconds"])
+        proj_max_regens = int(policy["max_regenerations"])
+
+        proj_rem_attempts = max(0, proj_max_attempts - proj_used_attempts)
+        proj_rem_seconds = round(max(0.0, proj_max_seconds - proj_used_seconds), 2)
+        proj_rem_regens = max(0, proj_max_regens - proj_used_regens)
+
+        acct_row = conn.execute(
+            "SELECT * FROM cinema_account_budgets WHERE account_tag=?",
+            (acct,),
+        ).fetchone()
+        window_seconds = int(acct_row["window_seconds"]) if acct_row else 86400
+        acct_max_attempts = (
+            int(acct_row["max_attempts"])
+            if acct_row and acct_row["max_attempts"] is not None
+            else None
+        )
+        acct_max_seconds = (
+            float(acct_row["max_requested_seconds"])
+            if acct_row and acct_row["max_requested_seconds"] is not None
+            else None
+        )
+        acct_chat_policy = (
+            str(acct_row["chat_policy"])
+            if acct_row and acct_row["chat_policy"]
+            else "strict"
+        )
+        cutoff_iso = (now_dt - timedelta(seconds=window_seconds)).isoformat()
+        acct_rows = conn.execute(
+            """
+            SELECT * FROM cinema_take_attempts
+            WHERE account_tag=? AND status != 'released_not_sent' AND created_at >= ?
+            """,
+            (acct, cutoff_iso),
+        ).fetchall()
+        acct_used_attempts = len(acct_rows)
+        acct_used_seconds = round(sum(float(r["requested_seconds"] or 0.0) for r in acct_rows), 2)
+        acct_rem_attempts = (
+            None if acct_max_attempts is None else max(0, acct_max_attempts - acct_used_attempts)
+        )
+        acct_rem_seconds = (
+            None
+            if acct_max_seconds is None
+            else round(max(0.0, acct_max_seconds - acct_used_seconds), 2)
+        )
+
+        # Page 5 & 6: any unresolved uncertain attempt halts new dispatches on BOTH project and account!
+        uncertain_row = conn.execute(
+            """
+            SELECT COUNT(*) AS cnt FROM cinema_take_attempts
+            WHERE (project_id=? OR account_tag=?) AND status='uncertain' AND reconciled=0
+            """,
+            (project_id, acct),
+        ).fetchone()
+        uncertain_halt = bool(uncertain_row and int(uncertain_row["cnt"]) > 0)
+
+        if budget_tier == "zero" or uncertain_halt:
+            eff_attempts = 0
+            eff_seconds = 0.0
+        else:
+            eff_attempts = (
+                proj_rem_attempts
+                if acct_rem_attempts is None
+                else min(proj_rem_attempts, acct_rem_attempts)
+            )
+            eff_seconds = (
+                proj_rem_seconds
+                if acct_rem_seconds is None
+                else round(min(proj_rem_seconds, acct_rem_seconds), 2)
+            )
+
+        return {
+            "generation_budget": budget_tier,
+            "allow_regeneration": allow_regen,
+            "allow_uncontrolled_chat": allow_chat,
+            "max_single_clip_seconds": CINEMA_MAX_SINGLE_CLIP_SECONDS,
+            "project_cap": {
+                "max_attempts": proj_max_attempts,
+                "used_attempts": proj_used_attempts,
+                "remaining_attempts": proj_rem_attempts,
+                "max_requested_seconds": proj_max_seconds,
+                "used_requested_seconds": proj_used_seconds,
+                "remaining_requested_seconds": proj_rem_seconds,
+                "max_regenerations": proj_max_regens,
+                "used_regenerations": proj_used_regens,
+                "remaining_regenerations": proj_rem_regens,
+                "regen_approved": allow_regen,
+            },
+            "account_cap": {
+                "account_tag": acct,
+                "window_seconds": window_seconds,
+                "max_attempts": acct_max_attempts,
+                "used_attempts_in_window": acct_used_attempts,
+                "remaining_attempts": acct_rem_attempts,
+                "max_requested_seconds": acct_max_seconds,
+                "used_requested_seconds_in_window": acct_used_seconds,
+                "remaining_requested_seconds": acct_rem_seconds,
+                "chat_policy": acct_chat_policy,
+                "uncertain_halt": uncertain_halt,
+            },
+            "effective_remaining_attempts": eff_attempts,
+            "effective_remaining_seconds": eff_seconds,
+            "uncertain_halt": uncertain_halt,
+        }
+
+    def compute_cinema_metering(
+        self,
+        conn: sqlite3.Connection,
+        project_id: str,
+        account_tag: str | None = None,
+    ) -> dict[str, Any]:
+        """Compute the 4 independent metering numbers (v5 Page 6 & 8). Unknown is ALWAYS None, never 0."""
+        prow = conn.execute("SELECT * FROM cinema_projects WHERE id=?", (project_id,)).fetchone()
+        if not prow:
+            raise ValueError(f"Cinema project '{project_id}' not found.")
+        pkeys = prow.keys()
+        acct = (
+            account_tag
+            or (prow["account_tag"] if "account_tag" in pkeys and prow["account_tag"] else "default")
+            or "default"
+        )
+
+        # 1. Sent messages to Muse chat
+        chat_rows = conn.execute(
+            "SELECT id, internal_execution_count FROM cinema_chat_messages WHERE project_id=? ORDER BY created_at ASC",
+            (project_id,),
+        ).fetchall()
+        sent_msg_ids = [r["id"] for r in chat_rows]
+
+        # 2. Actual attempts (controlled vs receipted vs unknown — NEVER guess from MP4 count)
+        attempt_rows = conn.execute(
+            "SELECT * FROM cinema_take_attempts WHERE project_id=? ORDER BY created_at ASC",
+            (project_id,),
+        ).fetchall()
+        active_attempts = [r for r in attempt_rows if r["status"] != "released_not_sent"]
+        controlled_dispatches = sum(1 for r in active_attempts if r["control_path"] == "controlled")
+        receipted_jobs = sum(1 for r in active_attempts if r["provider_job_id"])
+        unknown_count_items = sum(
+            1 for r in active_attempts if r["internal_execution_count"] is None
+        )
+        total_actual_attempts: int | None
+        if unknown_count_items > 0:
+            total_actual_attempts = None  # Unknown MUST stay None, distinct from 0!
+        else:
+            total_actual_attempts = sum(int(r["internal_execution_count"] or 0) for r in active_attempts)
+
+        # 3. Video seconds (requested, delivered, input, edited — all separate!)
+        requested_output_seconds = round(
+            sum(float(r["requested_seconds"] or 0.0) for r in active_attempts), 2
+        )
+        known_delivered_list = [
+            float(r["delivered_seconds"])
+            for r in active_attempts
+            if r["delivered_seconds"] is not None
+        ]
+        unknown_delivered = any(
+            r["delivered_seconds"] is None and r["status"] in ("delivered", "uncertain")
+            for r in active_attempts
+        )
+        delivered_output_seconds: float | None = (
+            None if unknown_delivered else round(sum(known_delivered_list), 2)
+        )
+        input_video_seconds = round(
+            sum(float(r["input_video_seconds"] or 0.0) for r in active_attempts), 2
+        )
+        seg_rows = conn.execute(
+            "SELECT timeline_start_sec, timeline_end_sec FROM cinema_timeline_segments WHERE project_id=?",
+            (project_id,),
+        ).fetchall()
+        if seg_rows:
+            edited_timeline_seconds = round(
+                sum(max(0.0, float(s["timeline_end_sec"]) - float(s["timeline_start_sec"])) for s in seg_rows),
+                2,
+            )
+        else:
+            shot_rows = conn.execute(
+                "SELECT duration_sec FROM cinema_shots WHERE project_id=?",
+                (project_id,),
+            ).fetchall()
+            edited_timeline_seconds = round(
+                sum(max(0.0, float(s["duration_sec"] or 0.0)) for s in shot_rows), 2
+            )
+
+        # 4. Reported account usage observations (attributed_delta stays None if concurrent/stale!)
+        obs_rows = conn.execute(
+            """
+            SELECT * FROM cinema_usage_observations
+            WHERE project_id=? OR (project_id IS NULL AND account_tag=?)
+            ORDER BY observed_at DESC
+            """,
+            (project_id, acct),
+        ).fetchall()
+        latest_obs: dict[str, Any] | None = None
+        attributed_delta: float | None = None
+        if obs_rows:
+            top = obs_rows[0]
+            latest_obs = {
+                "id": top["id"],
+                "account_tag": top["account_tag"],
+                "phase": top["phase"],
+                "window_type": top["window_type"],
+                "indicator_value": float(top["indicator_value"]) if top["indicator_value"] is not None else None,
+                "indicator_unit": top["indicator_unit"],
+                "concurrent_usage_detected": bool(top["concurrent_usage_detected"]),
+                "counter_updated": None if top["counter_updated"] is None else bool(top["counter_updated"]),
+                "attributed_delta": float(top["attributed_delta"]) if top["attributed_delta"] is not None else None,
+                "observed_at": top["observed_at"],
+            }
+            attributed_delta = latest_obs["attributed_delta"]
+
+        # Determine active control path across project's attempts/nodes
+        control_paths = {r["control_path"] for r in active_attempts}
+        if "chat_only" in control_paths and "controlled" not in control_paths:
+            control_path = "chat_only"
+        elif "controlled" in control_paths:
+            control_path = "controlled"
+        else:
+            node_modes = [
+                r["video_control_mode"]
+                for r in conn.execute(
+                    "SELECT video_control_mode FROM nodes WHERE provider='muse' AND status NOT IN ('offline','quota_exhausted')"
+                ).fetchall()
+                if "video_control_mode" in r.keys() and r["video_control_mode"]
+            ]
+            if "controlled" in node_modes:
+                control_path = "controlled"
+            elif "chat_only" in node_modes:
+                control_path = "chat_only"
+            else:
+                control_path = "none"
+
+        return {
+            "control_path": control_path,
+            "sent_messages": {
+                "count": len(sent_msg_ids),
+                "message_ids": sent_msg_ids,
+            },
+            "actual_attempts": {
+                "controlled_dispatches": controlled_dispatches,
+                "receipted_jobs": receipted_jobs,
+                "unknown_count_items": unknown_count_items,
+                "total_actual_attempts": total_actual_attempts,
+            },
+            "video_seconds": {
+                "requested_output_seconds": requested_output_seconds,
+                "delivered_output_seconds": delivered_output_seconds,
+                "known_delivered_seconds": round(sum(known_delivered_list), 2),
+                "input_video_seconds": input_video_seconds,
+                "edited_timeline_seconds": edited_timeline_seconds,
+            },
+            "reported_usage": {
+                "latest_observation": latest_obs,
+                "attributed_delta": attributed_delta,
+                "observations_count": len(obs_rows),
+            },
+        }
+
     def _submit_cinema_task_verification(
         self,
         conn: sqlite3.Connection,
@@ -2364,18 +2851,18 @@ class SwarmDB:
         req: TaskVerifyRequest,
         now: str,
     ) -> dict[str, Any]:
-        """Cinema Studio v3 verification: version lock, 5-axis rubric, independent dual budgets."""
+        """Cinema Architecture v5 verification: version lock, 5-axis rubric, preview->final, project/account budgets & conditional regen."""
         task_id = row["id"]
         task_before = self._row_to_task(row, conn)
         verifier_node = self._row_to_node(conn, verifier_row)
         meta = dict(task_before.cinema_meta or {})
 
-        # 1. Strict Cinema verifier eligibility (Standard independent Muse, Pro Gemini, Ultra independent Gemini, generative video_review)
+        # 1. Strict Cinema verifier eligibility (enforced even in swarm mode — v5 Pages 7, 11, 14)
         ok, elig_reason = check_cinema_verifier_eligibility(task_before, verifier_node)
         if not ok:
             raise ValueError(elig_reason)
 
-        # 2. Asset version & take attempt lock (PDF v3 Page 5 & 9 Acceptance Test #6)
+        # 2. Asset version & take attempt lock (v5 Pages 11 & 15)
         current_ver = int(meta.get("asset_version") or 0)
         if req.asset_version is not None and current_ver > 0 and int(req.asset_version) != current_ver:
             raise ValueError(
@@ -2392,7 +2879,7 @@ class SwarmDB:
                 f"does not match current '{meta.get('take_attempt_id')}'."
             )
 
-        # 3. 5-axis rubric evaluation with N/A denominator normalization (code weighted vote NEVER overrides film quality!)
+        # 3. 5-axis rubric evaluation with N/A denominator normalization
         rubric_eval = evaluate_cinema_rubric(
             rubric_scores=req.rubric_scores,
             technical_ok=req.technical_ok,
@@ -2494,76 +2981,158 @@ class SwarmDB:
         outcome = "done"
 
         if rubric_eval["approved"]:
-            # Hybrid two-stage review: if code layer was just approved, advance to composite/final review or done
-            meta["phase"] = "done"
-            meta["waiting_reason"] = None
-            meta["take_attempt_status"] = "completed"
-            conn.execute(
-                """
-                UPDATE tasks
-                SET status='done', current_verify_score=?, completed_verify_passes=completed_verify_passes + 1,
-                    reviewer_id=?, lease_expires_at=NULL, review_lease_expires_at=NULL,
-                    cinema_meta_json=?, updated_at=?
-                WHERE id=?
-                """,
-                (verifier_score, req.verifier_id, json.dumps(meta), now, task_id),
-            )
-            conn.execute(
-                "DELETE FROM task_verifications WHERE task_id=? AND review_round=? AND verdict='leased'",
-                (task_id, review_round),
-            )
-            if prev_owner:
-                conn.execute("UPDATE nodes SET tasks_completed = tasks_completed + 1 WHERE id=?", (prev_owner,))
-            if shot_id:
+            # v5 Page 10: If preview render of a code-driven shot was approved, render THAT SAME code_version at final quality!
+            render_stage = str(meta.get("render_stage") or "final").lower()
+            review_stage = str(meta.get("review_stage") or "final").lower()
+            if render_stage == "preview" and row["kind"] in ("video_code", "video_render"):
+                outcome = "preview_approved_queue_final"
+                meta["render_stage"] = "final"
+                meta["phase"] = "waiting_for_renderer"
+                meta["waiting_reason"] = "waiting_for_renderer"
                 conn.execute(
                     """
-                    UPDATE cinema_shots
-                    SET phase='done', reviewer_node_id=?, last_score=?, last_rubric_json=?,
-                        waiting_reason=NULL, updated_at=?
+                    UPDATE tasks
+                    SET kind='video_render', status='pending', assigned_to=NULL, reviewer_id=NULL,
+                        lease_expires_at=NULL, review_lease_expires_at=NULL,
+                        current_verify_score=0, completed_verify_passes=0,
+                        review_round=?, required_capabilities_json=?, cinema_meta_json=?, updated_at=?
                     WHERE id=?
                     """,
-                    (
-                        req.verifier_id,
-                        rubric_eval["quality_score"],
-                        json.dumps(rubric_eval["active_axes"]) if rubric_eval["active_axes"] else None,
-                        now,
-                        shot_id,
+                    (review_round + 1, json.dumps(["ffmpeg_code"]), json.dumps(meta), now, task_id),
+                )
+                if shot_id:
+                    conn.execute(
+                        """
+                        UPDATE cinema_shots
+                        SET render_stage='final', phase='waiting_for_renderer',
+                            waiting_reason='waiting_for_renderer', reviewer_node_id=?,
+                            last_score=?, last_rubric_json=?, updated_at=?
+                        WHERE id=?
+                        """,
+                        (
+                            req.verifier_id,
+                            rubric_eval["quality_score"],
+                            json.dumps(rubric_eval["active_axes"]) if rubric_eval["active_axes"] else None,
+                            now,
+                            shot_id,
+                        ),
+                    )
+                wake_targets = ["coder", "coordinator"]
+            elif engine == "hybrid" and review_stage == "code_layer":
+                # v5 Page 11: Hybrid code layer approved by tier reviewer -> advance to final composite Gemini review
+                outcome = "code_layer_approved_awaiting_final"
+                meta["review_stage"] = "final"
+                meta["phase"] = "reviewing"
+                meta["waiting_reason"] = None
+                conn.execute(
+                    """
+                    UPDATE tasks
+                    SET status='review', reviewer_id=NULL, review_lease_expires_at=NULL,
+                        current_verify_score=0, completed_verify_passes=0,
+                        review_round=?, cinema_meta_json=?, updated_at=?
+                    WHERE id=?
+                    """,
+                    (review_round + 1, json.dumps(meta), now, task_id),
+                )
+                if shot_id:
+                    conn.execute(
+                        "UPDATE cinema_shots SET reviewer_node_id=?, last_score=?, last_rubric_json=?, updated_at=? WHERE id=?",
+                        (
+                            req.verifier_id,
+                            rubric_eval["quality_score"],
+                            json.dumps(rubric_eval["active_axes"]) if rubric_eval["active_axes"] else None,
+                            now,
+                            shot_id,
+                        ),
+                    )
+                wake_targets = ["verifier", "coordinator"]
+            else:
+                meta["phase"] = "done"
+                meta["waiting_reason"] = None
+                meta["take_attempt_status"] = "completed"
+                conn.execute(
+                    """
+                    UPDATE tasks
+                    SET status='done', current_verify_score=?, completed_verify_passes=completed_verify_passes + 1,
+                        reviewer_id=?, lease_expires_at=NULL, review_lease_expires_at=NULL,
+                        cinema_meta_json=?, updated_at=?
+                    WHERE id=?
+                    """,
+                    (verifier_score, req.verifier_id, json.dumps(meta), now, task_id),
+                )
+                conn.execute(
+                    "DELETE FROM task_verifications WHERE task_id=? AND review_round=? AND verdict='leased'",
+                    (task_id, review_round),
+                )
+                if prev_owner:
+                    conn.execute("UPDATE nodes SET tasks_completed = tasks_completed + 1 WHERE id=?", (prev_owner,))
+                if shot_id:
+                    conn.execute(
+                        """
+                        UPDATE cinema_shots
+                        SET phase='done', reviewer_node_id=?, last_score=?, last_rubric_json=?,
+                            waiting_reason=NULL, updated_at=?
+                        WHERE id=?
+                        """,
+                        (
+                            req.verifier_id,
+                            rubric_eval["quality_score"],
+                            json.dumps(rubric_eval["active_axes"]) if rubric_eval["active_axes"] else None,
+                            now,
+                            shot_id,
+                        ),
+                    )
+                # If assembly or final cut was approved — or all shots in a no-assembly revision are now done — finalize revision + project!
+                if project_id:
+                    proj_row = conn.execute("SELECT status FROM cinema_projects WHERE id=?", (project_id,)).fetchone()
+                    if proj_row and proj_row["status"] != "cancelled":
+                        is_final = row["kind"] == "video_assembly" or bool(meta.get("is_final_cut"))
+                        if not is_final and revision_id:
+                            rem_shots = conn.execute(
+                                "SELECT COUNT(*) AS cnt FROM cinema_shots WHERE project_id=? AND revision_id=? AND phase != 'done'",
+                                (project_id, revision_id),
+                            ).fetchone()
+                            if rem_shots and int(rem_shots["cnt"]) == 0:
+                                is_final = True
+                        if is_final and meta.get("asset_id"):
+                            final_aid = meta["asset_id"]
+                            conn.execute(
+                                "UPDATE cinema_projects SET status='done', waiting_reason=NULL, final_asset_id=?, updated_at=? WHERE id=?",
+                                (final_aid, now, project_id),
+                            )
+                            if revision_id:
+                                conn.execute(
+                                    "UPDATE cinema_revisions SET status='done', final_asset_id=?, updated_at=? WHERE id=?",
+                                    (final_aid, now, revision_id),
+                                )
+                            conn.execute(
+                                "UPDATE goals SET status='completed', updated_at=? WHERE id=?",
+                                (now, row["goal_id"]),
+                            )
+                self._advance_goal_wave_if_ready(conn, row["goal_id"])
+                self._insert_message(
+                    conn,
+                    sender_id=req.verifier_id,
+                    recipient_id=None,
+                    kind="handoff",
+                    content=(
+                        f"@coordinator Cinema task {task_id} ({row['title']}) approved "
+                        f"(v{current_ver}, Q={rubric_eval['quality_score'] or 'pass'})."
                     ),
                 )
-            # If assembly or final cut was approved (and project not cancelled), finalize revision + project!
-            if project_id:
-                proj_row = conn.execute("SELECT status FROM cinema_projects WHERE id=?", (project_id,)).fetchone()
-                if proj_row and proj_row["status"] != "cancelled":
-                    is_final = row["kind"] == "video_assembly" or bool(meta.get("is_final_cut"))
-                    if is_final and meta.get("asset_id"):
-                        final_aid = meta["asset_id"]
-                        conn.execute(
-                            "UPDATE cinema_projects SET status='done', waiting_reason=NULL, final_asset_id=?, updated_at=? WHERE id=?",
-                            (final_aid, now, project_id),
-                        )
-                        if revision_id:
-                            conn.execute(
-                                "UPDATE cinema_revisions SET status='done', final_asset_id=?, updated_at=? WHERE id=?",
-                                (final_aid, now, revision_id),
-                            )
-                        conn.execute(
-                            "UPDATE goals SET status='completed', updated_at=? WHERE id=?",
-                            (now, row["goal_id"]),
-                        )
-            self._advance_goal_wave_if_ready(conn, row["goal_id"])
-            self._insert_message(
-                conn,
-                sender_id=req.verifier_id,
-                recipient_id=None,
-                kind="handoff",
-                content=(
-                    f"@coordinator Cinema task {task_id} ({row['title']}) approved "
-                    f"(v{current_ver}, Q={rubric_eval['quality_score'] or 'pass'})."
-                ),
-            )
-            wake_targets = ["coordinator", "coder"]
+                wake_targets = ["coordinator", "coder"]
         else:
-            # Rejected: archive rejected take for comparison, enforce independent dual budgets
+            # Rejected: archive rejected take for comparison, keep dispatched attempt CONSUMED (v5 Page 6 Step 4!)
+            if meta.get("take_attempt_id"):
+                conn.execute(
+                    """
+                    UPDATE cinema_take_attempts
+                    SET status='rejected_consumed', updated_at=?
+                    WHERE id=? AND status IN ('dispatched', 'in_flight', 'delivered')
+                    """,
+                    (now, meta["take_attempt_id"]),
+                )
+
             rejected_history = list(meta.get("rejected_history") or [])
             rejected_history.append(
                 {
@@ -2635,16 +3204,39 @@ class SwarmDB:
                 next_req_caps = ["ffmpeg_code"] if tier == "standard" else []
                 outcome = "retry_engine_pivot"
             else:
-                # Generative retry (anchor_continue, reshoot, hybrid plate pivot)
-                if gen_take_count >= max_gen_takes:
-                    needs_review_reason = f"generative_take_budget_exhausted:{gen_take_count}/{max_gen_takes}"
+                # v5 Pages 4 & 11: Conditional regeneration governed by WHOLE-PROJECT + ACCOUNT budget & owner prior approval!
+                if project_id:
+                    bstatus = self.compute_cinema_budget_status(conn, project_id)
+                    btier = bstatus["generation_budget"]
+                    pcap = bstatus["project_cap"]
+                    req_sec = float(meta.get("requested_seconds") or meta.get("duration_sec") or 6.0)
+                    if btier in ("zero", "economy") or pcap["max_regenerations"] <= 0:
+                        needs_review_reason = f"regeneration_forbidden_in_budget:{btier}"
+                    elif not bstatus["allow_regeneration"]:
+                        needs_review_reason = "regeneration_requires_owner_approval"
+                    elif pcap["remaining_regenerations"] <= 0:
+                        needs_review_reason = f"regeneration_cap_exhausted:{pcap['used_regenerations']}/{pcap['max_regenerations']}"
+                    elif bstatus["uncertain_halt"]:
+                        needs_review_reason = "uncertain_consumption_halt"
+                    elif bstatus["effective_remaining_attempts"] <= 0 or bstatus["effective_remaining_seconds"] < req_sec:
+                        needs_review_reason = "waiting_for_budget"
+                    else:
+                        if repair_tier == "engine_pivot" and fix_recipe.get("new_engine"):
+                            meta["engine"] = str(fix_recipe["new_engine"]).lower()
+                        meta["take_attempt_id"] = None
+                        meta["take_attempt_status"] = None
+                        meta["operation_type"] = "regenerate"
+                        next_phase = "rendering"
+                        outcome = f"retry_{repair_tier}"
                 else:
-                    if repair_tier == "engine_pivot" and fix_recipe.get("new_engine"):
-                        meta["engine"] = str(fix_recipe["new_engine"]).lower()
-                    meta["take_attempt_id"] = None
-                    meta["take_attempt_status"] = None
-                    next_phase = "rendering"
-                    outcome = f"retry_{repair_tier}"
+                    if gen_take_count >= max_gen_takes:
+                        needs_review_reason = f"generative_take_budget_exhausted:{gen_take_count}/{max_gen_takes}"
+                    else:
+                        meta["take_attempt_id"] = None
+                        meta["take_attempt_status"] = None
+                        meta["operation_type"] = "regenerate"
+                        next_phase = "rendering"
+                        outcome = f"retry_{repair_tier}"
 
             feedback_text = req.notes or "; ".join(rubric_eval["reasons"]) or "Cinema review rejected."
 
@@ -2722,13 +3314,14 @@ class SwarmDB:
                     conn.execute(
                         """
                         UPDATE cinema_shots
-                        SET engine=?, phase=?, waiting_reason=NULL, code_fix_count=?, gen_take_count=?,
+                        SET engine=?, operation_type=?, phase=?, waiting_reason=NULL, code_fix_count=?, gen_take_count=?,
                             take_attempt_id=?, last_score=?, last_rubric_json=?, last_fix_recipe_json=?,
                             rejected_history_json=?, updated_at=?
                         WHERE id=?
                         """,
                         (
                             meta.get("engine", engine),
+                            meta.get("operation_type", "generate"),
                             next_phase,
                             code_fix_count,
                             gen_take_count,

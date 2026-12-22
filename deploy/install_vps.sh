@@ -140,11 +140,16 @@ else
   fi
 fi
 
-# v2 defaults for existing installs too (only added when absent).
+# v2 & Cinema v5 defaults for existing installs too (only added when absent; VPS never installs/runs ffmpeg).
+sudo mkdir -p "${SWARM_HOME}/data/media"
 ensure_env_default SWARM_OFFLINE_SECONDS 180
 ensure_env_default SWARM_BUNDLE_OFFLINE_SECONDS 1800
 ensure_env_default SWARM_VERIFIER_RATIO 4
 ensure_env_default SWARM_ACK_TIMEOUT_SECONDS 120
+ensure_env_default SWARM_MEDIA_DIR "${SWARM_HOME}/data/media"
+ensure_env_default SWARM_MEDIA_MAX_FILE_BYTES 536870912
+ensure_env_default SWARM_MEDIA_TTL_HOURS 72
+ensure_env_default SWARM_ACCOUNT_BUDGET_WINDOW_SECONDS 86400
 
 # Optional repo wiring: --repo-url <git_ssh_or_https_url>
 # Initializes a deploy key, points the Hub at ${SWARM_HOME}/repo with

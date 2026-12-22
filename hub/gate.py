@@ -56,7 +56,7 @@ ALLOWED_COMMANDS = frozenset(
         "mode",
         "node-update",
         "task-verify",
-        # Cinema Studio v3 commands (strict allowlist; zero shell execution).
+        # Cinema Architecture v5 commands (strict allowlist; zero shell execution).
         "media-push",
         "media-pull",
         "media-info",
@@ -68,6 +68,12 @@ ALLOWED_COMMANDS = frozenset(
         "cinema-generate",
         "cinema-edit",
         "cinema-cancel",
+        "cinema-consume-permit",
+        "cinema-reconcile",
+        "cinema-usage-log",
+        "cinema-account-budget",
+        "cinema-project-policy",
+        "cinema-archive",
     }
 )
 
@@ -163,10 +169,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_reg.add_argument("--tags", default=None, help="Comma-separated tag list")
     p_reg.add_argument("--model", default=None, help="Model name (e.g. neon, hydrogen, muse)")
     p_reg.add_argument("--verifier-score", type=int, default=None, help="Weighted verifier score 1..20")
-    p_reg.add_argument("--account-tag", default=None, help="Shared account tag for video_slots cap")
+    p_reg.add_argument("--account-tag", default=None, help="Shared account tag for video_slots & account budget")
     p_reg.add_argument("--video-slots", type=int, default=None, help="Generative video slots (default 1)")
     p_reg.add_argument("--render-slots", type=int, default=None, help="Cloud render/FFmpeg slots (default 1)")
     p_reg.add_argument("--execution-env", default=None, choices=["cloud", "local"])
+    p_reg.add_argument("--video-control-mode", default=None, choices=["controlled", "chat_only", "none"])
+    p_reg.add_argument("--chat-policy", default=None, choices=["strict", "owner_approved_chat"])
 
     p_hb = sub.add_parser("heartbeat")
     p_hb.add_argument("--agent", required=True)
@@ -278,6 +286,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_node_upd.add_argument("--video-slots", type=int, default=None)
     p_node_upd.add_argument("--render-slots", type=int, default=None)
     p_node_upd.add_argument("--execution-env", default=None, choices=["cloud", "local"])
+    p_node_upd.add_argument("--video-control-mode", default=None, choices=["controlled", "chat_only", "none"])
+    p_node_upd.add_argument("--chat-policy", default=None, choices=["strict", "owner_approved_chat"])
     p_node_upd.add_argument("--capabilities", default=None)
 
     p_verify = sub.add_parser("task-verify")
@@ -297,7 +307,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_verify.add_argument("--fix-recipe-json", default=None)
     p_verify.add_argument("--replay-only", action="store_true")
 
-    # --- Cinema Studio v3 subcommands ---
+    # --- Cinema Architecture v5 subcommands ---
     p_mpush = sub.add_parser("media-push")
     p_mpush.add_argument("--action", required=True, choices=["init", "chunk", "complete"])
 
@@ -314,8 +324,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_probe.add_argument("--stdin-json", action="store_true")
     p_probe.add_argument("--ffmpeg-ok", default=None, choices=["true", "false"])
     p_probe.add_argument("--ffprobe-ok", default=None, choices=["true", "false"])
+    p_probe.add_argument("--audio-sample-ok", default=None, choices=["true", "false"])
     p_probe.add_argument("--mp4-transfer-ok", default=None, choices=["true", "false"])
     p_probe.add_argument("--persian-font-ok", default=None, choices=["true", "false"])
+    p_probe.add_argument("--browser-ok", default=None, choices=["true", "false"])
+    p_probe.add_argument("--webgl-ok", default=None, choices=["true", "false"])
+    p_probe.add_argument("--free-disk-mb", type=int, default=None)
     p_probe.add_argument("--sample-render-ms", type=int, default=None)
     p_probe.add_argument("--max-resolution", default=None)
 
@@ -338,12 +352,36 @@ def build_parser() -> argparse.ArgumentParser:
     p_cgen.add_argument("--prompt", default=None)
     p_cgen.add_argument("--duration", type=float, default=15.0)
     p_cgen.add_argument("--aspect-ratio", default="16:9")
-    p_cgen.add_argument("--tier", default="pro", choices=["standard", "pro", "ultra"])
+    p_cgen.add_argument("--tier", "--quality", dest="tier", default="pro", choices=["standard", "pro", "ultra"])
+    p_cgen.add_argument("--budget", default="economy", choices=["zero", "economy", "balanced", "cinematic"])
+    p_cgen.add_argument("--account-tag", default=None)
 
     sub.add_parser("cinema-edit")  # Reads CinemaEditRequest JSON from stdin
 
     p_ccancel = sub.add_parser("cinema-cancel")
     p_ccancel.add_argument("--project", required=True)
+
+    p_cperm = sub.add_parser("cinema-consume-permit")
+    p_cperm.add_argument("--attempt", required=True)
+    p_cperm.add_argument("--agent", required=True)
+    p_cperm.add_argument("--permit", required=True)
+    p_cperm.add_argument("--job-id", default=None)
+
+    p_crec = sub.add_parser("cinema-reconcile")
+    p_crec.add_argument("--attempt", required=True)
+
+    sub.add_parser("cinema-usage-log")  # Reads CinemaUsageObservationRequest JSON from stdin
+
+    p_cab = sub.add_parser("cinema-account-budget")
+    p_cab.add_argument("--account", required=True)
+    p_cab.add_argument("--stdin-json", action="store_true")
+
+    p_cpp = sub.add_parser("cinema-project-policy")
+    p_cpp.add_argument("--project", required=True)
+
+    p_carc = sub.add_parser("cinema-archive")
+    p_carc.add_argument("--project", required=True)
+    p_carc.add_argument("--kind", default=None)
 
     return parser
 
@@ -420,6 +458,10 @@ def execute_gate(
             payload["render_slots"] = args.render_slots
         if args.execution_env is not None:
             payload["execution_env"] = args.execution_env
+        if args.video_control_mode is not None:
+            payload["video_control_mode"] = args.video_control_mode
+        if args.chat_policy is not None:
+            payload["chat_policy"] = args.chat_policy
         return requester("POST", "/api/nodes/register", payload)
 
     if cmd == "heartbeat":
@@ -607,6 +649,10 @@ def execute_gate(
             payload["render_slots"] = args.render_slots
         if args.execution_env is not None:
             payload["execution_env"] = args.execution_env
+        if args.video_control_mode is not None:
+            payload["video_control_mode"] = args.video_control_mode
+        if args.chat_policy is not None:
+            payload["chat_policy"] = args.chat_policy
         if args.capabilities is not None:
             payload["capabilities"] = _split_csv(args.capabilities)
         return requester(
@@ -676,10 +722,18 @@ def execute_gate(
                 payload["ffmpeg_ok"] = args.ffmpeg_ok == "true"
             if args.ffprobe_ok is not None:
                 payload["ffprobe_ok"] = args.ffprobe_ok == "true"
+            if args.audio_sample_ok is not None:
+                payload["audio_sample_ok"] = args.audio_sample_ok == "true"
             if args.mp4_transfer_ok is not None:
                 payload["mp4_transfer_ok"] = args.mp4_transfer_ok == "true"
             if args.persian_font_ok is not None:
                 payload["persian_font_ok"] = args.persian_font_ok == "true"
+            if args.browser_ok is not None:
+                payload["browser_ok"] = args.browser_ok == "true"
+            if args.webgl_ok is not None:
+                payload["webgl_ok"] = args.webgl_ok == "true"
+            if args.free_disk_mb is not None:
+                payload["free_disk_mb"] = args.free_disk_mb
             if args.sample_render_ms is not None:
                 payload["sample_render_ms"] = args.sample_render_ms
             if args.max_resolution is not None:
@@ -715,8 +769,12 @@ def execute_gate(
                 "prompt": prompt,
                 "duration_sec": args.duration,
                 "aspect_ratio": args.aspect_ratio,
+                "quality": args.tier,
                 "quality_tier": args.tier,
+                "generation_budget": args.budget,
             }
+            if args.account_tag:
+                payload["account_tag"] = args.account_tag
         return requester("POST", "/api/cinema/generate", payload)
 
     if cmd == "cinema-edit":
@@ -725,6 +783,52 @@ def execute_gate(
 
     if cmd == "cinema-cancel":
         return requester("POST", f"/api/cinema/projects/{urllib.parse.quote(args.project)}/cancel", {})
+
+    if cmd == "cinema-consume-permit":
+        payload = {
+            "agent_id": args.agent,
+            "permit_token": args.permit,
+            "provider_job_id": args.job_id,
+        }
+        return requester(
+            "POST",
+            f"/api/cinema/attempts/{urllib.parse.quote(args.attempt)}/consume-permit",
+            payload,
+        )
+
+    if cmd == "cinema-reconcile":
+        payload = _read_stdin_json(stdin_text)
+        return requester(
+            "POST",
+            f"/api/cinema/attempts/{urllib.parse.quote(args.attempt)}/reconcile",
+            payload,
+        )
+
+    if cmd == "cinema-usage-log":
+        payload = _read_stdin_json(stdin_text)
+        return requester("POST", "/api/cinema/usage-observations", payload)
+
+    if cmd == "cinema-account-budget":
+        if args.stdin_json:
+            payload = _read_stdin_json(stdin_text)
+            return requester(
+                "PUT",
+                f"/api/cinema/accounts/{urllib.parse.quote(args.account)}/budget",
+                payload,
+            )
+        return requester("GET", f"/api/cinema/accounts/{urllib.parse.quote(args.account)}/budget")
+
+    if cmd == "cinema-project-policy":
+        payload = _read_stdin_json(stdin_text)
+        return requester(
+            "PATCH",
+            f"/api/cinema/projects/{urllib.parse.quote(args.project)}/policy",
+            payload,
+        )
+
+    if cmd == "cinema-archive":
+        qs = f"?{urllib.parse.urlencode({'kind': args.kind})}" if args.kind else ""
+        return requester("GET", f"/api/cinema/projects/{urllib.parse.quote(args.project)}/archive{qs}")
 
     raise PermissionError(f"Unhandled command: {cmd}")
 

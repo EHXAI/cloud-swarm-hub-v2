@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from typing import Any, Literal
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 ProviderType = Literal["antigravity", "gemini", "muse", "claude", "gpt", "custom"]
 TierType = Literal["high", "medium", "fast"]
@@ -40,12 +40,34 @@ ResolutionMode = Literal["normal", "weighted_vote", "coordinator_override"]
 FileAction = Literal["create", "update", "delete"]
 
 CinemaQualityTier = Literal["standard", "pro", "ultra"]
+CinemaGenerationBudget = Literal["zero", "economy", "balanced", "cinematic"]
+CinemaControlMode = Literal["controlled", "chat_only", "none"]
+CinemaChatPolicy = Literal["strict", "owner_approved_chat"]
+CinemaRenderStage = Literal["preview", "final"]
+CinemaOperationType = Literal["generate", "continue", "generative_edit", "regenerate"]
+CinemaAttemptStatus = Literal[
+    "reserved",
+    "dispatched",
+    "in_flight",
+    "delivered",
+    "uncertain",
+    "rejected_consumed",
+    "cancelled_consumed",
+    "failed_after_dispatch",
+    "released_not_sent",
+]
+CinemaSegmentType = Literal["generative_cut", "code_layer", "archive_clip", "overlay"]
+CinemaEditLayer = Literal["auto", "subtitle", "price_text", "overlay", "color_mask", "generative"]
 CinemaEngine = Literal["muse_cinema", "motion_code", "hybrid", "ffmpeg_master"]
 CinemaShotPhase = Literal[
     "planning",
     "concept_select",
     "authoring",
     "waiting_for_renderer",
+    "waiting_for_budget",
+    "waiting_for_reviewer",
+    "waiting_for_reconciliation",
+    "waiting_for_owner_approval",
     "rendering",
     "reviewing",
     "done",
@@ -59,6 +81,8 @@ CinemaProjectStatus = Literal[
     "producing",
     "assembling",
     "review",
+    "waiting_for_budget",
+    "waiting_for_reconciliation",
     "done",
     "needs_review",
     "cancelled",
@@ -81,10 +105,47 @@ CINEMA_TASK_KINDS: frozenset[str] = frozenset(
     }
 )
 CINEMA_MAX_GENERATIVE_TAKES = 3
+CINEMA_MAX_SINGLE_CLIP_SECONDS = 30.0
 CINEMA_MIN_TOTAL_SCORE = 82.0
 CINEMA_MIN_AXIS_SCORE = 14
 CINEMA_HARD_REJECT_AXIS_SCORE = 10
 CINEMA_RUBRIC_AXES: tuple[str, ...] = ("story", "continuity", "physics", "text_ui", "audio")
+
+# Swarm Cinema Architecture v5 — Page 4: Four Generation Budget Tiers (whole-project caps)
+# Regenerations are counted INSIDE max_attempts and max_requested_seconds, and require owner approval.
+CINEMA_GENERATION_BUDGET_POLICIES: dict[str, dict[str, Any]] = {
+    "zero": {
+        "max_attempts": 0,
+        "max_requested_seconds": 0.0,
+        "max_regenerations": 0,
+        "auto_regen_allowed": False,
+    },
+    "economy": {
+        "max_attempts": 1,
+        "max_requested_seconds": 30.0,
+        "max_regenerations": 0,
+        "auto_regen_allowed": False,
+    },
+    "balanced": {
+        "max_attempts": 3,
+        "max_requested_seconds": 90.0,
+        "max_regenerations": 1,
+        "auto_regen_allowed": False,
+    },
+    "cinematic": {
+        "max_attempts": 5,
+        "max_requested_seconds": 150.0,
+        "max_regenerations": 2,
+        "auto_regen_allowed": False,
+    },
+}
+
+CINEMA_BUDGET_RANK: dict[str, int] = {
+    "zero": 0,
+    "economy": 1,
+    "balanced": 2,
+    "cinematic": 3,
+}
 
 CINEMA_TIER_POLICIES: dict[str, dict[str, Any]] = {
     "standard": {
@@ -219,6 +280,8 @@ class NodeRegisterRequest(BaseModel):
     video_slots: int = Field(default=1, ge=0, le=10)
     render_slots: int = Field(default=1, ge=0, le=10)
     execution_env: ExecutionEnvType = "cloud"
+    video_control_mode: CinemaControlMode = "controlled"
+    chat_policy: CinemaChatPolicy = "strict"
 
 
 class NodeUpdateRequest(BaseModel):
@@ -232,6 +295,8 @@ class NodeUpdateRequest(BaseModel):
     video_slots: int | None = Field(default=None, ge=0, le=10)
     render_slots: int | None = Field(default=None, ge=0, le=10)
     execution_env: ExecutionEnvType | None = None
+    video_control_mode: CinemaControlMode | None = None
+    chat_policy: CinemaChatPolicy | None = None
 
 
 class NodeRecord(BaseModel):
@@ -255,6 +320,8 @@ class NodeRecord(BaseModel):
     active_render_slots: int = 0
     video_quota_until: str | None = None
     execution_env: ExecutionEnvType = "cloud"
+    video_control_mode: CinemaControlMode = "controlled"
+    chat_policy: CinemaChatPolicy = "strict"
     probe_report: dict[str, Any] | None = None
     tasks_completed: int = 0
     tasks_failed: int = 0
@@ -288,13 +355,18 @@ class VideoCooldownRequest(BaseModel):
 class NodeProbeRequest(BaseModel):
     ffmpeg_ok: bool = False
     ffprobe_ok: bool = False
+    audio_sample_ok: bool = False
     persian_font_ok: bool = False
     mp4_transfer_ok: bool = False
+    browser_ok: bool = False
     webgl_ok: bool = False
     animation_tool_ok: bool = False
+    animation_tools: list[str] = Field(default_factory=list)
     free_disk_mb: int | None = None
     sample_render_ms: int | None = None
+    max_resolution: str | None = None
     font_name: str | None = None
+    notes: str | None = None
     details: dict[str, Any] = Field(default_factory=dict)
     add_capabilities: list[str] = Field(default_factory=list)
 
@@ -607,7 +679,7 @@ class SwarmMetrics(BaseModel):
     cinema_shots_waiting_renderer: int = 0
 
 
-# ---------- Cinema Studio v3 Models ----------
+# ---------- Cinema Architecture v5 Models ----------
 
 
 def compute_edit_frame_window(
@@ -615,7 +687,7 @@ def compute_edit_frame_window(
     end_sec: float,
     fps: int = 24,
 ) -> dict[str, Any]:
-    """Compute 0-indexed frame window and outside boundary reference frames (PDF v3 Page 7)."""
+    """Compute 0-indexed frame window and outside boundary reference frames (v5 Page 13)."""
     if start_sec < 0 or end_sec <= start_sec:
         raise ValueError("Edit window requires 0 <= start_sec < end_sec.")
     if fps <= 0:
@@ -641,7 +713,7 @@ def select_cinema_engine(
     needs_exact_text_or_ui: bool,
     existing_clip_only: bool = False,
 ) -> CinemaEngine:
-    """Deterministic auto-engine selector (PDF v3 Page 3)."""
+    """Deterministic build-method selector (v5 Pages 1, 3, 10): archive/edit/code before generation."""
     if existing_clip_only and not needs_realism and not needs_exact_text_or_ui:
         return "ffmpeg_master"
     if needs_realism and needs_exact_text_or_ui:
@@ -651,6 +723,72 @@ def select_cinema_engine(
     if needs_exact_text_or_ui:
         return "motion_code"
     return "ffmpeg_master"
+
+
+def build_strict_chat_clip_prompt(
+    prompt: str,
+    duration_sec: float,
+    *,
+    reference_hint: str | None = None,
+) -> str:
+    """Format a bounded single-clip prompt for optional chat-only dispatch (v5 Page 5).
+
+    Note: This conveys user preference only and never guarantees internal generator execution count.
+    """
+    dur = max(1, min(int(round(duration_sec)), int(CINEMA_MAX_SINGLE_CLIP_SECONDS)))
+    ref_part = f" با حفظ مرجع {reference_hint}" if reference_hint else ""
+    clean = (prompt or "").strip().rstrip(".")
+    return (
+        f"فقط یک کلیپ {dur} ثانیه‌ای از {clean}{ref_part} بساز. "
+        "حرکت پیوسته و بدون برش، نوشته، موسیقی یا دیالوگ اضافه باشد. "
+        "پس از نخستین تلاش متوقف شو. اگر ممکن نیست، فقط علت را بگو."
+    )
+
+
+def compute_plan_tradeoff_summary(
+    shots: list[dict[str, Any]],
+    timeline_segments: list[dict[str, Any]],
+    tradeoff_alternatives: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Summarize planned generative attempts vs fresh output seconds (v5 Pages 3 & 12)."""
+    gen_shots = [
+        s
+        for s in shots
+        if s.get("engine") in ("muse_cinema", "hybrid") and not s.get("reused_asset_id")
+    ]
+    planned_attempts = len(gen_shots)
+    planned_fresh_seconds = round(
+        sum(float(s.get("requested_seconds") or s.get("duration_sec") or 0.0) for s in gen_shots),
+        2,
+    )
+    reused_archive_segments = sum(1 for seg in timeline_segments if seg.get("reused_from_archive"))
+    code_only_segments = sum(
+        1 for seg in timeline_segments if seg.get("segment_type") in ("code_layer", "overlay")
+    )
+    shared_take_segments = sum(
+        1 for seg in timeline_segments if seg.get("segment_type") == "generative_cut"
+    )
+    alts = list(tradeoff_alternatives or [])
+    conflict_detected = False
+    if alts:
+        for alt in alts:
+            alt_att = int(alt.get("planned_attempts", planned_attempts))
+            alt_sec = float(alt.get("planned_fresh_seconds", planned_fresh_seconds))
+            if (alt_att < planned_attempts and alt_sec > planned_fresh_seconds) or (
+                alt_att > planned_attempts and alt_sec < planned_fresh_seconds
+            ):
+                conflict_detected = True
+                break
+    return {
+        "planned_attempts": planned_attempts,
+        "planned_fresh_seconds": planned_fresh_seconds,
+        "reused_archive_segments": reused_archive_segments,
+        "code_only_segments": code_only_segments,
+        "generative_cut_segments": shared_take_segments,
+        "calls_saved_by_one_take": max(0, shared_take_segments - planned_attempts),
+        "tradeoff_conflict": conflict_detected,
+        "tradeoff_alternatives": alts,
+    }
 
 
 class MediaAssetRecord(BaseModel):
@@ -707,12 +845,34 @@ class CinemaGenerateRequest(BaseModel):
     duration_sec: float = Field(default=15.0, ge=2.0, le=600.0)
     aspect_ratio: str = Field(default="9:16", max_length=16)
     fps: int = Field(default=24, ge=12, le=60)
+    # v5 Page 4 & 8: quality (coding tier) and generation_budget (generator cap) are two separate choices.
+    quality: CinemaQualityTier | None = None
     quality_tier: CinemaQualityTier = "pro"
+    generation_budget: CinemaGenerationBudget = "economy"
+    build_method: CinemaEngine | None = None
     engine_override: CinemaEngine | None = None
     reference_asset_ids: list[str] = Field(default_factory=list)
-    max_generative_takes: int = Field(default=CINEMA_MAX_GENERATIVE_TAKES, ge=1, le=5)
+    max_generative_takes: int | None = Field(default=None, ge=0, le=5)
+    account_tag: str = Field(default="default", min_length=1, max_length=64)
+    allow_regeneration: bool = False
+    allow_uncontrolled_chat: bool = False
     idempotency_key: str | None = Field(default=None, max_length=128)
     owner_id: str | None = Field(default=None, max_length=64)
+
+    @model_validator(mode="after")
+    def _sync_v5_aliases(self) -> "CinemaGenerateRequest":
+        if self.quality is not None:
+            self.quality_tier = self.quality
+        else:
+            self.quality = self.quality_tier
+        if self.build_method is not None and self.engine_override is None:
+            self.engine_override = self.build_method
+        elif self.engine_override is not None and self.build_method is None:
+            self.build_method = self.engine_override
+        policy = CINEMA_GENERATION_BUDGET_POLICIES[self.generation_budget]
+        if self.max_generative_takes is None:
+            self.max_generative_takes = int(policy["max_attempts"])
+        return self
 
 
 class CinemaEditRequest(BaseModel):
@@ -726,11 +886,24 @@ class CinemaEditRequest(BaseModel):
     keep_original_audio: bool = True
     locked_elements: list[str] = Field(default_factory=list)
     subtitle_only: bool = False
+    edit_layer: CinemaEditLayer | None = None
+    editable_layer_key: str | None = Field(default=None, max_length=64)
+    layer_patch: dict[str, Any] = Field(default_factory=dict)
+    requested_seconds: float | None = Field(default=None, gt=0.0, le=CINEMA_MAX_SINGLE_CLIP_SECONDS)
     allow_expand_window: bool = False
+    quality: CinemaQualityTier | None = None
     quality_tier: CinemaQualityTier | None = None
     engine_override: CinemaEngine | None = None
     idempotency_key: str | None = Field(default=None, max_length=128)
     owner_id: str | None = Field(default=None, max_length=64)
+
+    @model_validator(mode="after")
+    def _sync_edit_aliases(self) -> "CinemaEditRequest":
+        if self.quality is not None and self.quality_tier is None:
+            self.quality_tier = self.quality
+        elif self.quality_tier is not None and self.quality is None:
+            self.quality = self.quality_tier
+        return self
 
 
 class CinemaImportRequest(BaseModel):
@@ -745,6 +918,70 @@ class CinemaImportRequest(BaseModel):
     owner_id: str | None = Field(default=None, max_length=64)
 
 
+class CinemaTimelineSegmentPlanItem(BaseModel):
+    """Maps an edit timeline cut onto a raw take/shot/archive file with [source_in_sec, source_out_sec] (v5 Pages 3, 12, 14)."""
+
+    seq_index: int = Field(default=1, ge=1, le=200)
+    title: str = Field(..., min_length=1, max_length=200)
+    segment_type: CinemaSegmentType = "generative_cut"
+    timeline_start_sec: float = Field(default=0.0, ge=0.0)
+    timeline_end_sec: float = Field(..., gt=0.0)
+    source_shot_key: str | None = Field(default=None, max_length=64)
+    source_take_id: str | None = Field(default=None, max_length=64)
+    source_asset_id: str | None = Field(default=None, max_length=64)
+    source_in_sec: float = Field(default=0.0, ge=0.0)
+    source_out_sec: float = Field(default=0.0, ge=0.0)
+    crop_transform: dict[str, Any] | None = None
+    editable_layer_key: str | None = Field(default=None, max_length=64)
+    reused_from_archive: bool = False
+    audio_source: str = Field(default="original", max_length=64)
+
+
+class CinemaTimelineSegmentRecord(BaseModel):
+    id: str
+    project_id: str
+    revision_id: str
+    seq_index: int
+    title: str
+    segment_type: CinemaSegmentType
+    timeline_start_sec: float
+    timeline_end_sec: float
+    source_shot_id: str | None = None
+    source_take_id: str | None = None
+    source_asset_id: str | None = None
+    source_in_sec: float = 0.0
+    source_out_sec: float = 0.0
+    crop_transform: dict[str, Any] | None = None
+    editable_layer_key: str | None = None
+    reused_from_archive: bool = False
+    audio_source: str = "original"
+    created_at: str
+    updated_at: str
+
+
+class CinemaEditableLayerInput(BaseModel):
+    layer_key: str = Field(..., min_length=1, max_length=64)
+    layer_type: Literal["text", "price", "subtitle", "logo", "mask", "code", "audio"] = "text"
+    content: dict[str, Any] = Field(default_factory=dict)
+    code_asset_id: str | None = None
+    dependency_versions: dict[str, str] = Field(default_factory=dict)
+    font_versions: dict[str, str] = Field(default_factory=dict)
+
+
+class CinemaEditableLayerRecord(BaseModel):
+    id: str
+    project_id: str
+    revision_id: str
+    layer_key: str
+    layer_type: str
+    content: dict[str, Any] = Field(default_factory=dict)
+    code_asset_id: str | None = None
+    dependency_versions: dict[str, str] = Field(default_factory=dict)
+    font_versions: dict[str, str] = Field(default_factory=dict)
+    created_at: str
+    updated_at: str
+
+
 class CinemaShotPlanItem(BaseModel):
     key: str | None = Field(default=None, max_length=64)
     title: str = Field(..., min_length=2, max_length=200)
@@ -756,7 +993,15 @@ class CinemaShotPlanItem(BaseModel):
     needs_realism: bool = True
     needs_exact_text_or_ui: bool = False
     existing_clip_only: bool = False
+    quality: CinemaQualityTier | None = None
     quality_tier: CinemaQualityTier | None = None
+    operation_type: CinemaOperationType = "generate"
+    requested_seconds: float | None = Field(default=None, ge=0.0, le=CINEMA_MAX_SINGLE_CLIP_SECONDS)
+    input_video_seconds: float = Field(default=0.0, ge=0.0)
+    reused_asset_id: str | None = None
+    render_stage: CinemaRenderStage = "final"
+    required_render_features: list[str] = Field(default_factory=list)
+    editable_layer_key: str | None = Field(default=None, max_length=64)
     wave: int = Field(default=1, ge=0, le=100)
     depends_on: list[str] = Field(default_factory=list)
     reference_asset_ids: list[str] = Field(default_factory=list)
@@ -764,11 +1009,22 @@ class CinemaShotPlanItem(BaseModel):
     requires_lip_sync: bool = False
     concept_options: list[dict[str, Any]] = Field(default_factory=list)
 
+    @model_validator(mode="after")
+    def _sync_shot_quality(self) -> "CinemaShotPlanItem":
+        if self.quality is not None and self.quality_tier is None:
+            self.quality_tier = self.quality
+        elif self.quality_tier is not None and self.quality is None:
+            self.quality = self.quality_tier
+        return self
+
 
 class CinemaPlanRequest(BaseModel):
     created_by: str = "coordinator"
     soul_manifest: dict[str, Any] = Field(default_factory=dict)
     shots: list[CinemaShotPlanItem] = Field(..., min_length=1, max_length=60)
+    timeline_segments: list[CinemaTimelineSegmentPlanItem] = Field(default_factory=list)
+    editable_layers: list[CinemaEditableLayerInput] = Field(default_factory=list)
+    tradeoff_alternatives: list[dict[str, Any]] = Field(default_factory=list)
     include_assembly: bool = True
 
 
@@ -778,7 +1034,13 @@ class CinemaShotActionRequest(BaseModel):
         "submit_concepts",
         "select_concept",
         "submit_code_bundle",
+        "reserve_take_attempt",
         "register_take_attempt",
+        "consume_permit",
+        "record_receipt",
+        "release_unsent_reservation",
+        "record_chat_dispatch",
+        "reconcile_attempt",
         "deliver_asset",
         "submit_assembly",
     ]
@@ -787,13 +1049,139 @@ class CinemaShotActionRequest(BaseModel):
     render_bundle_asset_id: str | None = None
     code_summary: str | None = None
     code_spec: dict[str, Any] = Field(default_factory=dict)
+    dependencies: list[str] = Field(default_factory=list)
+    font_versions: dict[str, str] = Field(default_factory=dict)
+    asset_versions: dict[str, int] = Field(default_factory=dict)
+    reproducible_settings: dict[str, Any] = Field(default_factory=dict)
+    render_stage: CinemaRenderStage | None = None
     take_attempt_id: str | None = None
+    operation_type: CinemaOperationType | None = None
+    requested_seconds: float | None = Field(default=None, gt=0.0, le=CINEMA_MAX_SINGLE_CLIP_SECONDS)
+    delivered_seconds: float | None = Field(default=None, ge=0.0)
+    input_video_seconds: float = Field(default=0.0, ge=0.0)
+    permit_token: str | None = None
+    provider_job_id: str | None = None
+    proof_not_sent: bool = False
+    chat_prompt_text: str | None = None
+    provider_refunded: bool = False
+    refund_note: str | None = None
+    reconcile_notes: str | None = None
     asset_id: str | None = None
     preview_asset_id: str | None = None
     contact_sheet_asset_id: str | None = None
     technical_ok: bool = True
     metadata: dict[str, Any] = Field(default_factory=dict)
     replay_only: bool = False
+
+
+class CinemaAccountBudgetRequest(BaseModel):
+    max_attempts: int | None = Field(default=None, ge=0, le=1000)
+    window_seconds: int = Field(default=86400, ge=60, le=2592000)
+    max_requested_seconds: float | None = Field(default=None, ge=0.0, le=36000.0)
+    chat_policy: CinemaChatPolicy = "strict"
+    updated_by: str = Field(default="owner", min_length=1, max_length=64)
+
+
+class CinemaAccountBudgetRecord(BaseModel):
+    account_tag: str
+    max_attempts: int | None = None
+    window_seconds: int = 86400
+    max_requested_seconds: float | None = None
+    chat_policy: CinemaChatPolicy = "strict"
+    used_attempts_in_window: int = 0
+    used_requested_seconds_in_window: float = 0.0
+    remaining_attempts: int | None = None
+    remaining_requested_seconds: float | None = None
+    uncertain_halt: bool = False
+    updated_by: str = "owner"
+    updated_at: str
+
+
+class CinemaProjectPolicyUpdateRequest(BaseModel):
+    generation_budget: CinemaGenerationBudget | None = None
+    allow_regeneration: bool | None = None
+    allow_uncontrolled_chat: bool | None = None
+    account_tag: str | None = Field(default=None, min_length=1, max_length=64)
+    updated_by: str = Field(default="owner", min_length=1, max_length=64)
+
+
+class CinemaPermitConsumeRequest(BaseModel):
+    agent_id: str = Field(..., min_length=2, max_length=64)
+    permit_token: str = Field(..., min_length=8, max_length=256)
+    provider_job_id: str | None = Field(default=None, max_length=128)
+
+
+class CinemaAttemptReconcileRequest(BaseModel):
+    reconciled_by: str = Field(default="owner", min_length=1, max_length=64)
+    provider_job_id: str | None = Field(default=None, max_length=128)
+    asset_id: str | None = None
+    delivered_seconds: float | None = Field(default=None, ge=0.0)
+    internal_execution_count: int | None = Field(default=None, ge=0)
+    provider_refunded: bool = False
+    refund_note: str | None = None
+    release_as_not_sent: bool = False
+    proof_not_sent: bool = False
+    notes: str | None = None
+
+
+class CinemaUsageObservationRequest(BaseModel):
+    account_tag: str = Field(default="default", min_length=1, max_length=64)
+    project_id: str | None = None
+    take_attempt_id: str | None = None
+    phase: Literal["before", "after", "standalone"] = "standalone"
+    window_type: str = Field(default="unknown", max_length=64)
+    indicator_value: float | None = None
+    indicator_unit: str | None = Field(default=None, max_length=32)
+    concurrent_usage_detected: bool = False
+    counter_updated: bool | None = None
+    raw_output: str | None = Field(default=None, max_length=4000)
+
+
+class CinemaUsageObservationRecord(BaseModel):
+    id: str
+    account_tag: str
+    project_id: str | None = None
+    take_attempt_id: str | None = None
+    phase: Literal["before", "after", "standalone"] = "standalone"
+    window_type: str = "unknown"
+    indicator_value: float | None = None
+    indicator_unit: str | None = None
+    concurrent_usage_detected: bool = False
+    counter_updated: bool | None = None
+    attributed_delta: float | None = None
+    raw_output: str | None = None
+    observed_at: str
+
+
+class CinemaTakeAttemptRecord(BaseModel):
+    """Public summary of a generation attempt (never exposes permit_token or raw hash)."""
+
+    id: str
+    project_id: str
+    shot_id: str | None = None
+    revision_id: str | None = None
+    account_tag: str
+    node_id: str | None = None
+    operation_type: CinemaOperationType = "generate"
+    control_path: Literal["controlled", "chat_only"] = "controlled"
+    requested_seconds: float = 0.0
+    delivered_seconds: float | None = None
+    input_video_seconds: float = 0.0
+    permit_consumed: bool = False
+    permit_consumed_at: str | None = None
+    provider_job_id: str | None = None
+    chat_message_id: str | None = None
+    internal_execution_count: int | None = None
+    status: CinemaAttemptStatus
+    provider_refunded: bool = False
+    refund_note: str | None = None
+    reconciled: bool = False
+    reconciled_by: str | None = None
+    reconciled_notes: str | None = None
+    asset_id: str | None = None
+    asset_sha256: str | None = None
+    created_at: str
+    updated_at: str
 
 
 class CinemaShotRecord(BaseModel):
@@ -809,6 +1197,11 @@ class CinemaShotRecord(BaseModel):
     duration_sec: float
     engine: CinemaEngine
     quality_tier: CinemaQualityTier
+    render_stage: CinemaRenderStage = "final"
+    operation_type: CinemaOperationType = "generate"
+    requested_seconds: float = 0.0
+    reused_asset_id: str | None = None
+    manual_prompt: str | None = None
     phase: CinemaShotPhase
     status: TaskStatus
     depends_on_shot_ids: list[str] = Field(default_factory=list)
@@ -864,18 +1257,30 @@ class CinemaProjectRecord(BaseModel):
     duration_sec: float
     aspect_ratio: str
     fps: int
-    quality_tier: CinemaQualityTier
+    quality: CinemaQualityTier = "pro"
+    quality_tier: CinemaQualityTier = "pro"
+    generation_budget: CinemaGenerationBudget = "economy"
+    account_tag: str = "default"
+    allow_regeneration: bool = False
+    allow_uncontrolled_chat: bool = False
+    control_path: CinemaControlMode = "controlled"
     engine_override: CinemaEngine | None = None
     status: CinemaProjectStatus
     waiting_reason: str | None = None
     current_revision_id: str | None = None
     base_asset_id: str | None = None
     final_asset_id: str | None = None
-    max_generative_takes: int = CINEMA_MAX_GENERATIVE_TAKES
+    max_generative_takes: int = 1
     reference_asset_ids: list[str] = Field(default_factory=list)
     edit_spec: dict[str, Any] | None = None
+    plan_summary: dict[str, Any] | None = None
     shots: list[CinemaShotRecord] = Field(default_factory=list)
     revisions: list[CinemaRevisionRecord] = Field(default_factory=list)
+    timeline_segments: list[CinemaTimelineSegmentRecord] = Field(default_factory=list)
+    editable_layers: list[CinemaEditableLayerRecord] = Field(default_factory=list)
+    take_attempts: list[CinemaTakeAttemptRecord] = Field(default_factory=list)
+    metering: dict[str, Any] | None = None
+    budget_status: dict[str, Any] | None = None
     created_at: str
     updated_at: str
 
@@ -883,6 +1288,7 @@ class CinemaProjectRecord(BaseModel):
 class CinemaTokenCreateRequest(BaseModel):
     owner_id: str = Field(..., min_length=2, max_length=64, pattern=r"^[a-zA-Z0-9][a-zA-Z0-9._-]*$")
     label: str = Field(default="cinema-mcp-client", max_length=100)
+    max_generation_budget: CinemaGenerationBudget = "economy"
     token: str | None = Field(default=None, min_length=12, max_length=128)
 
 
@@ -891,7 +1297,9 @@ class CinemaTokenRecord(BaseModel):
     owner_id: str
     label: str
     scope: Literal["cinema"] = "cinema"
+    max_generation_budget: CinemaGenerationBudget = "economy"
     token_preview: str
     created_at: str
     revoked: bool = False
+
 

@@ -31,6 +31,8 @@ class HubConfig:
     cinema_api_token: str | None = None
     upload_ticket_ttl_seconds: int = 600
     download_ticket_ttl_seconds: int = 600
+    default_account_budget_window_seconds: int = 86400
+    default_account_max_attempts: int | None = None
 
 
 def load_config() -> HubConfig:
@@ -43,6 +45,8 @@ def load_config() -> HubConfig:
     policy = os.environ.get("SWARM_ROUTING_POLICY", "save_ag").strip()
     if policy not in {"save_ag", "balanced", "all_hands"}:
         policy = "save_ag"
+    acct_max_raw = os.environ.get("SWARM_ACCOUNT_MAX_VIDEO_ATTEMPTS", "").strip()
+    acct_max = int(acct_max_raw) if acct_max_raw.isdigit() else None
 
     return HubConfig(
         api_token=os.environ.get("SWARM_API_TOKEN", "dev-swarm-token").strip(),
@@ -67,4 +71,8 @@ def load_config() -> HubConfig:
         cinema_api_token=cinema_tok,
         upload_ticket_ttl_seconds=int(os.environ.get("SWARM_UPLOAD_TICKET_TTL", "600")),
         download_ticket_ttl_seconds=int(os.environ.get("SWARM_DOWNLOAD_TICKET_TTL", "600")),
+        default_account_budget_window_seconds=int(
+            os.environ.get("SWARM_ACCOUNT_BUDGET_WINDOW_SECONDS", "86400")
+        ),
+        default_account_max_attempts=acct_max,
     )

@@ -212,10 +212,12 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--tags", default=None, help="Comma-separated tag list")
     r.add_argument("--model", default=None, help="Model name (e.g. neon, hydrogen, muse)")
     r.add_argument("--verifier-score", type=int, default=None, help="Weighted verifier score 1..20")
-    r.add_argument("--account-tag", default=None, help="Shared account tag for video_slots cap")
+    r.add_argument("--account-tag", default=None, help="Shared account tag for video_slots & account budget")
     r.add_argument("--video-slots", type=int, default=None, help="Generative video slots (default 1)")
     r.add_argument("--render-slots", type=int, default=None, help="Cloud render slots (default 1)")
     r.add_argument("--execution-env", default=None, choices=["cloud", "local"])
+    r.add_argument("--video-control-mode", default=None, choices=["controlled", "chat_only", "none"])
+    r.add_argument("--chat-policy", default=None, choices=["strict", "owner_approved_chat"])
 
     n = sub.add_parser("next")
     n.add_argument("--agent", required=True)
@@ -325,6 +327,8 @@ def build_parser() -> argparse.ArgumentParser:
     nu.add_argument("--video-slots", type=int, default=None)
     nu.add_argument("--render-slots", type=int, default=None)
     nu.add_argument("--execution-env", default=None, choices=["cloud", "local"])
+    nu.add_argument("--video-control-mode", default=None, choices=["controlled", "chat_only", "none"])
+    nu.add_argument("--chat-policy", default=None, choices=["strict", "owner_approved_chat"])
     nu.add_argument("--capabilities", default=None)
 
     tv = sub.add_parser("task-verify")
@@ -344,7 +348,7 @@ def build_parser() -> argparse.ArgumentParser:
     tv.add_argument("--fix-recipe-json", default=None)
     tv.add_argument("--replay-only", action="store_true")
 
-    # --- Cinema Studio v3 subcommands ---
+    # --- Cinema Architecture v5 subcommands ---
     np = sub.add_parser("node-probe")
     np.add_argument("--agent", required=True)
     np.add_argument("--file", default=None, help="JSON probe report file (reads stdin if omitted)")
@@ -370,13 +374,41 @@ def build_parser() -> argparse.ArgumentParser:
     cg.add_argument("--prompt", default=None)
     cg.add_argument("--duration", type=float, default=15.0)
     cg.add_argument("--aspect-ratio", default="16:9")
-    cg.add_argument("--tier", default="pro", choices=["standard", "pro", "ultra"])
+    cg.add_argument("--tier", "--quality", dest="tier", default="pro", choices=["standard", "pro", "ultra"])
+    cg.add_argument("--budget", default="economy", choices=["zero", "economy", "balanced", "cinematic"])
+    cg.add_argument("--account-tag", default=None)
 
     ce = sub.add_parser("cinema-edit")
     ce.add_argument("--file", default=None, help="Edit request JSON file (reads stdin if omitted)")
 
     cc = sub.add_parser("cinema-cancel")
     cc.add_argument("--project", required=True)
+
+    cperm = sub.add_parser("cinema-consume-permit")
+    cperm.add_argument("--attempt", required=True)
+    cperm.add_argument("--agent", required=True)
+    cperm.add_argument("--permit", required=True)
+    cperm.add_argument("--job-id", default=None)
+
+    crec = sub.add_parser("cinema-reconcile")
+    crec.add_argument("--attempt", required=True)
+    crec.add_argument("--file", default=None)
+
+    cul = sub.add_parser("cinema-usage-log")
+    cul.add_argument("--file", default=None)
+
+    cab = sub.add_parser("cinema-account-budget")
+    cab.add_argument("--account", required=True)
+    cab.add_argument("--file", default=None)
+    cab.add_argument("--stdin-json", action="store_true")
+
+    cpp = sub.add_parser("cinema-project-policy")
+    cpp.add_argument("--project", required=True)
+    cpp.add_argument("--file", default=None)
+
+    carc = sub.add_parser("cinema-archive")
+    carc.add_argument("--project", required=True)
+    carc.add_argument("--kind", default=None)
 
     mi = sub.add_parser("media-info")
     mi.add_argument("--asset-id", required=True)
@@ -467,6 +499,10 @@ def main(argv: list[str] | None = None) -> int:
             gate.extend(["--render-slots", str(args.render_slots)])
         if args.execution_env is not None:
             gate.extend(["--execution-env", args.execution_env])
+        if args.video_control_mode is not None:
+            gate.extend(["--video-control-mode", args.video_control_mode])
+        if args.chat_policy is not None:
+            gate.extend(["--chat-policy", args.chat_policy])
         body = {
             "id": args.id,
             "name": args.name,
@@ -490,6 +526,10 @@ def main(argv: list[str] | None = None) -> int:
             body["render_slots"] = args.render_slots
         if args.execution_env is not None:
             body["execution_env"] = args.execution_env
+        if args.video_control_mode is not None:
+            body["video_control_mode"] = args.video_control_mode
+        if args.chat_policy is not None:
+            body["chat_policy"] = args.chat_policy
         res = client.invoke(gate, "POST", "/api/nodes/register", body)
     elif cmd == "next":
         gate = ["next", "--agent", args.agent, "--mode", args.mode]
@@ -674,6 +714,12 @@ def main(argv: list[str] | None = None) -> int:
         if args.execution_env is not None:
             gate.extend(["--execution-env", args.execution_env])
             body["execution_env"] = args.execution_env
+        if args.video_control_mode is not None:
+            gate.extend(["--video-control-mode", args.video_control_mode])
+            body["video_control_mode"] = args.video_control_mode
+        if args.chat_policy is not None:
+            gate.extend(["--chat-policy", args.chat_policy])
+            body["chat_policy"] = args.chat_policy
         if args.capabilities is not None:
             gate.extend(["--capabilities", args.capabilities])
             body["capabilities"] = _split_csv(args.capabilities)
@@ -785,20 +831,22 @@ def main(argv: list[str] | None = None) -> int:
                 "prompt": prompt,
                 "duration_sec": args.duration,
                 "aspect_ratio": args.aspect_ratio,
+                "quality": args.tier,
                 "quality_tier": args.tier,
+                "generation_budget": args.budget,
             }
-            res = client.invoke(
-                [
-                    "cinema-generate",
-                    "--prompt", prompt,
-                    "--duration", str(args.duration),
-                    "--aspect-ratio", args.aspect_ratio,
-                    "--tier", args.tier,
-                ],
-                "POST",
-                "/api/cinema/generate",
-                payload,
-            )
+            gate = [
+                "cinema-generate",
+                "--prompt", prompt,
+                "--duration", str(args.duration),
+                "--aspect-ratio", args.aspect_ratio,
+                "--tier", args.tier,
+                "--budget", args.budget,
+            ]
+            if args.account_tag:
+                payload["account_tag"] = args.account_tag
+                gate.extend(["--account-tag", args.account_tag])
+            res = client.invoke(gate, "POST", "/api/cinema/generate", payload)
     elif cmd == "cinema-edit":
         raw = open(args.file, encoding="utf-8").read() if args.file else sys.stdin.read()
         payload = json.loads(raw)
@@ -809,6 +857,75 @@ def main(argv: list[str] | None = None) -> int:
             "POST",
             f"/api/cinema/projects/{urllib.parse.quote(args.project)}/cancel",
             {},
+        )
+    elif cmd == "cinema-consume-permit":
+        gate = [
+            "cinema-consume-permit",
+            "--attempt", args.attempt,
+            "--agent", args.agent,
+            "--permit", args.permit,
+        ]
+        body = {
+            "agent_id": args.agent,
+            "permit_token": args.permit,
+            "provider_job_id": args.job_id,
+        }
+        if args.job_id is not None:
+            gate.extend(["--job-id", args.job_id])
+        res = client.invoke(
+            gate,
+            "POST",
+            f"/api/cinema/attempts/{urllib.parse.quote(args.attempt)}/consume-permit",
+            body,
+        )
+    elif cmd == "cinema-reconcile":
+        raw = open(args.file, encoding="utf-8").read() if args.file else sys.stdin.read()
+        payload = json.loads(raw)
+        res = client.invoke(
+            ["cinema-reconcile", "--attempt", args.attempt],
+            "POST",
+            f"/api/cinema/attempts/{urllib.parse.quote(args.attempt)}/reconcile",
+            payload,
+        )
+    elif cmd == "cinema-usage-log":
+        raw = open(args.file, encoding="utf-8").read() if args.file else sys.stdin.read()
+        payload = json.loads(raw)
+        res = client.invoke(["cinema-usage-log"], "POST", "/api/cinema/usage-observations", payload)
+    elif cmd == "cinema-account-budget":
+        if args.file or getattr(args, "stdin_json", False):
+            raw = open(args.file, encoding="utf-8").read() if args.file else sys.stdin.read()
+            payload = json.loads(raw)
+            res = client.invoke(
+                ["cinema-account-budget", "--account", args.account, "--stdin-json"],
+                "PUT",
+                f"/api/cinema/accounts/{urllib.parse.quote(args.account)}/budget",
+                payload,
+            )
+        else:
+            res = client.invoke(
+                ["cinema-account-budget", "--account", args.account],
+                "GET",
+                f"/api/cinema/accounts/{urllib.parse.quote(args.account)}/budget",
+            )
+    elif cmd == "cinema-project-policy":
+        raw = open(args.file, encoding="utf-8").read() if args.file else sys.stdin.read()
+        payload = json.loads(raw)
+        res = client.invoke(
+            ["cinema-project-policy", "--project", args.project],
+            "PATCH",
+            f"/api/cinema/projects/{urllib.parse.quote(args.project)}/policy",
+            payload,
+        )
+    elif cmd == "cinema-archive":
+        gate = ["cinema-archive", "--project", args.project]
+        qs = ""
+        if args.kind:
+            gate.extend(["--kind", args.kind])
+            qs = f"?{urllib.parse.urlencode({'kind': args.kind})}"
+        res = client.invoke(
+            gate,
+            "GET",
+            f"/api/cinema/projects/{urllib.parse.quote(args.project)}/archive{qs}",
         )
     elif cmd == "media-info":
         res = client.invoke(

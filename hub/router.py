@@ -56,13 +56,19 @@ def _cinema_task_matches_policy(
     policy: RoutingPolicy,
     all_nodes: list[NodeRecord],
     now_dt=None,
+    db: SwarmDB | None = None,
+    conn: sqlite3.Connection | None = None,
 ) -> tuple[bool, int]:
-    """Strict Cinema Studio v3 scheduler (PDF v3 Pages 2, 4, 8).
+    """Strict Cinema Architecture v5 scheduler (Pages 1, 4, 5, 7, 9, 14).
 
-    Enforces tier rules (`standard`/`pro`/`ultra`), cloud-only render execution,
-    independent `video_slots`/`render_slots`, and video cooldown isolation.
-    `save_ag` applies ONLY between already-eligible options; it NEVER overrides
-    Pro/Ultra Gemini authoring or Pro Muse-only rendering.
+    Enforces:
+    - Coding tier rules (`standard`/`pro`/`ultra`) and cloud-only render execution.
+    - Control path (`controlled` vs `chat_only` strict/owner-approved) before dispatch.
+    - Whole-project + account rolling-window budgets, `zero` budget block (even on Ultra),
+      owner-approved regeneration, and `uncertain_halt`.
+    - Independent `video_slots` / `render_slots` and video cooldown isolation.
+    - `save_ag` applies ONLY between already-eligible options; it NEVER overrides
+      Pro/Ultra Gemini authoring or Pro Muse-only rendering.
     """
     now_dt = now_dt or utc_now()
     meta = task.cinema_meta or {}
@@ -73,7 +79,14 @@ def _cinema_task_matches_policy(
     node_caps = {c.strip().lower() for c in node.capabilities if c.strip()}
     req_caps = {c.strip().lower() for c in task.required_capabilities if c.strip()}
 
-    if phase in ("done", "needs_review", "cancelled"):
+    if phase in (
+        "done",
+        "needs_review",
+        "cancelled",
+        "waiting_for_budget",
+        "waiting_for_reconciliation",
+        "waiting_for_owner_approval",
+    ):
         return (False, 0)
     if meta.get("take_attempt_status") == "uncertain":
         # Never auto-dispatch a duplicate take while previous attempt status is unknown
@@ -107,7 +120,7 @@ def _cinema_task_matches_policy(
         or (task.kind == "video_edit" and engine == "ffmpeg_master")
         or phase == "waiting_for_renderer"
     ):
-        # Local personal computer connection NEVER grants cloud render permission (Page 4)
+        # Local personal computer connection NEVER grants cloud render permission (v5 Page 9)
         if node.execution_env != "cloud":
             return (False, 0)
         allowed_renderers = tier_policy["allowed_render_providers"]
@@ -120,19 +133,35 @@ def _cinema_task_matches_policy(
         if node.render_slots <= 0 or node.active_render_slots >= node.render_slots:
             return (False, 0)
 
-        # Rank eligible cloud renderers: queue headroom, probed speed, locality, then save_ag tie-break
+        # Optional probed feature requirements (v5 Page 9: persian_font, audio, browser, webgl)
+        probe = node.probe_report or {}
+        req_features = [str(f).strip().lower() for f in (meta.get("required_render_features") or [])]
+        if "persian_font" in req_features and not (probe.get("persian_font_ok") or "persian_font" in node_caps):
+            return (False, 0)
+        if "browser" in req_features and not (probe.get("browser_ok") or "browser" in node_caps):
+            return (False, 0)
+        if "webgl" in req_features and not (probe.get("webgl_ok") or "webgl" in node_caps):
+            return (False, 0)
+        if "audio" in req_features and probe and probe.get("audio_sample_ok") is False and "audio_render" not in node_caps:
+            return (False, 0)
+
+        # Rank eligible cloud renderers: queue headroom, probed speed, disk space, locality, then save_ag tie-break
         score = 70 + max(0, node.render_slots - node.active_render_slots) * 8
         if meta.get("renderer_node_id") == node.id:
-            score += 15  # prefer same node for preview + final render locality
-        if node.probe_report and isinstance(node.probe_report.get("sample_render_ms"), (int, float)):
-            ms = max(100, int(node.probe_report["sample_render_ms"]))
+            score += 20  # prefer same node for preview + final render locality (v5 Page 9)
+        if isinstance(probe.get("sample_render_ms"), (int, float)):
+            ms = max(100, int(probe["sample_render_ms"]))
             score += max(0, 20 - int(ms / 1000))
+        if isinstance(probe.get("free_disk_mb"), (int, float)) and probe["free_disk_mb"] < 256:
+            score -= 15
         if policy == "save_ag" and node.provider == "muse":
             score += 10  # save_ag tie-break ONLY among allowed renderers (e.g. Ultra)
         return (True, score)
 
     # 4. Generative video (`muse_cinema` or generative plate of `hybrid` / `video_edit`)
     if node.provider != "muse" or node.execution_env != "cloud":
+        return (False, 0)
+    if node.video_control_mode == "none":
         return (False, 0)
     if not ({"video_gen", "video_edit"} & node_caps):
         return (False, 0)
@@ -148,10 +177,38 @@ def _cinema_task_matches_policy(
     # Separate video_slots cap per Muse account across all tabs
     if node.video_slots <= 0 or node.active_video_slots >= node.video_slots:
         return (False, 0)
-    max_takes = int(meta.get("max_generative_takes") or CINEMA_MAX_GENERATIVE_TAKES)
-    gen_takes = int(meta.get("gen_take_count") or 0)
-    if max_takes <= 0 or gen_takes >= max_takes:
-        return (False, 0)
+
+    # v5 Pages 4, 5, 6, 14: Check control path, whole-project + account rolling budget, and uncertain_halt!
+    project_id = meta.get("project_id")
+    if db is not None and conn is not None and project_id:
+        try:
+            bstatus = db.compute_cinema_budget_status(
+                conn, project_id, account_tag=node.account_tag, now_dt=now_dt
+            )
+        except Exception:
+            return (False, 0)
+        if bstatus["uncertain_halt"]:
+            return (False, 0)
+        if bstatus["generation_budget"] == "zero":
+            return (False, 0)
+        # Control path check: chat_only is BLOCKED in strict mode (default) unless owner enabled allow_uncontrolled_chat
+        if node.video_control_mode == "chat_only":
+            if not bstatus["allow_uncontrolled_chat"]:
+                return (False, 0)
+        req_sec = float(meta.get("requested_seconds") or meta.get("duration_sec") or 6.0)
+        if bstatus["effective_remaining_attempts"] <= 0 or bstatus["effective_remaining_seconds"] < req_sec:
+            return (False, 0)
+        if str(meta.get("operation_type") or "generate").lower() == "regenerate":
+            pcap = bstatus["project_cap"]
+            if not bstatus["allow_regeneration"] or pcap["remaining_regenerations"] <= 0:
+                return (False, 0)
+    else:
+        if node.video_control_mode == "chat_only" and node.chat_policy == "strict":
+            return (False, 0)
+        max_takes = int(meta.get("max_generative_takes") or CINEMA_MAX_GENERATIVE_TAKES)
+        gen_takes = int(meta.get("gen_take_count") or 0)
+        if max_takes <= 0 or gen_takes >= max_takes:
+            return (False, 0)
     return (True, 90)
 
 
@@ -161,10 +218,14 @@ def _task_matches_policy(
     policy: RoutingPolicy,
     all_nodes: list[NodeRecord],
     now_dt=None,
+    db: SwarmDB | None = None,
+    conn: sqlite3.Connection | None = None,
 ) -> tuple[bool, int]:
     """Return (eligible, priority_score) for assigning `task` to `node`."""
     if is_cinema_task(task):
-        return _cinema_task_matches_policy(task, node, policy, all_nodes, now_dt=now_dt)
+        return _cinema_task_matches_policy(
+            task, node, policy, all_nodes, now_dt=now_dt, db=db, conn=conn
+        )
 
     if task.required_capabilities:
         node_caps = {c.strip().lower() for c in node.capabilities if c.strip()}
@@ -672,7 +733,9 @@ def claim_next_work(
                         continue
                     if not _deps_satisfied(t, tasks_by_id):
                         continue
-                    eligible, score = _task_matches_policy(t, node, policy, all_nodes, now_dt=now_dt)
+                    eligible, score = _task_matches_policy(
+                        t, node, policy, all_nodes, now_dt=now_dt, db=db, conn=conn
+                    )
                     if eligible:
                         is_previous = bool(
                             t.vote_summary

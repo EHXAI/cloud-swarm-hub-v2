@@ -1,12 +1,24 @@
-"""Shared Cinema Studio v3 domain service used identically by REST API, Dashboard, SSH Gate, and MCP.
+"""Shared Cinema Architecture v5 domain service used identically by REST API, Dashboard, SSH Gate, and MCP.
 
-Enforces all Cinema Studio v3 invariants:
+Enforces all Swarm Cinema Architecture v5 invariants (Pages 1-15):
 - Zero rendering/transcoding/probing on the VPS (Media Store transfers only).
 - Dual-domain independence (`cinema` goals coexist with `code` goals).
-- Idempotent requests, non-destructive revisions with 0-indexed frame precision,
-  subtitle-only zero-generative-cost edits, and scoped client ownership isolation.
-- Three quality tiers (`standard`, `pro`, `ultra`) with independent code_fix and
-  generative take counters, version-locked verification, and deterministic `needs_review` stop.
+- Separate Coding Quality Tier (`standard` / `pro` / `ultra`) and Generation Budget
+  (`zero` / `economy` / `balanced` / `cinematic`, default `pro` + `economy`).
+- Timeline-vs-Take separation: multiple timeline cuts with different IDs map onto ONE raw
+  take/file via `[source_in_sec, source_out_sec]` + optional crop/transform; editable layers
+  (price/text/subtitle/logo/mask/code) re-render at 0 generative cost.
+- Atomic pre-send reservation across WHOLE-PROJECT cap + ACCOUNT rolling-window cap +
+  conditional owner-approved regeneration, issuing a cryptographic one-time `permit_token`
+  consumed right at tool execution time.
+- Two execution paths (`controlled` vs `chat_only`): strict default blocks uncontrolled chat
+  and prepares code preview + manual prompt; optional owner-approved chat dispatch logs
+  message_id, keeps internal execution count strictly `None` (unknown, distinct from 0), and
+  halts further dispatches on that account & project until reconciled.
+- Four independent metering numbers (`sent_messages`, `actual_attempts`, `video_seconds`,
+  `reported_usage`) where unknown is ALWAYS `None` (never faked as 0 or guessed from MP4 count).
+- Non-destructive revisions on the SAME project ID: edits, tab switches, or tier upgrades NEVER
+  reset project generation budget counters.
 """
 
 from __future__ import annotations
@@ -22,26 +34,43 @@ from typing import Any
 from hub.db import SwarmDB, iso_now, parse_iso, short_id, utc_now
 from hub.media_store import MediaStore, infer_mime_type, sanitize_filename
 from hub.models import (
+    CINEMA_BUDGET_RANK,
+    CINEMA_GENERATION_BUDGET_POLICIES,
     CINEMA_MAX_GENERATIVE_TAKES,
+    CINEMA_MAX_SINGLE_CLIP_SECONDS,
     CINEMA_TIER_POLICIES,
+    CinemaAccountBudgetRecord,
+    CinemaAccountBudgetRequest,
+    CinemaAttemptReconcileRequest,
     CinemaEditRequest,
+    CinemaEditableLayerRecord,
     CinemaGenerateRequest,
     CinemaImportRequest,
+    CinemaPermitConsumeRequest,
     CinemaPlanRequest,
+    CinemaProjectPolicyUpdateRequest,
     CinemaProjectRecord,
     CinemaRevisionRecord,
     CinemaShotActionRequest,
     CinemaShotRecord,
+    CinemaTakeAttemptRecord,
+    CinemaTimelineSegmentRecord,
     CinemaTokenCreateRequest,
     CinemaTokenRecord,
+    CinemaUsageObservationRecord,
+    CinemaUsageObservationRequest,
     MediaAssetRecord,
     MediaPushChunkRequest,
     MediaPushCompleteRequest,
     MediaPushInitRequest,
     TaskCreateItem,
+    build_strict_chat_clip_prompt,
     compute_edit_frame_window,
+    compute_plan_tradeoff_summary,
     select_cinema_engine,
 )
+
+NON_GENERATIVE_EDIT_LAYERS = frozenset({"subtitle", "price_text", "overlay", "color_mask"})
 
 
 def _hash_secret(raw: str) -> str:
@@ -53,8 +82,17 @@ def _request_fingerprint(payload: dict[str, Any]) -> str:
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
+def _jload(val: str | None, default: Any) -> Any:
+    if not val:
+        return default
+    try:
+        return json.loads(val)
+    except (ValueError, TypeError):
+        return default
+
+
 class CinemaService:
-    """Unified Cinema Studio v3 service shared by REST API, Dashboard, SSH Gate, and MCP."""
+    """Unified Cinema Architecture v5 service shared by REST API, Dashboard, SSH Gate, and MCP."""
 
     def __init__(
         self,
@@ -63,12 +101,28 @@ class CinemaService:
         upload_ticket_ttl_seconds: int = 600,
         download_ticket_ttl_seconds: int = 600,
         static_cinema_token: str | None = None,
+        default_account_window_seconds: int = 86400,
+        default_account_max_attempts: int | None = None,
     ) -> None:
         self.db = db
         self.media_store = media_store
         self.upload_ticket_ttl_seconds = max(30, int(upload_ticket_ttl_seconds))
         self.download_ticket_ttl_seconds = max(30, int(download_ticket_ttl_seconds))
         self.static_cinema_token = static_cinema_token
+        self.default_account_window_seconds = max(60, int(default_account_window_seconds))
+        self.default_account_max_attempts = default_account_max_attempts
+        if self.default_account_max_attempts is not None:
+            now = iso_now()
+            with self.db.transaction() as conn:
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO cinema_account_budgets(
+                        account_tag, max_attempts, window_seconds, max_requested_seconds,
+                        chat_policy, updated_by, updated_at
+                    ) VALUES ('default', ?, ?, NULL, 'strict', 'config', ?)
+                    """,
+                    (self.default_account_max_attempts, self.default_account_window_seconds, now),
+                )
 
     # ---------- Scoped Cinema Tokens & Ownership ----------
 
@@ -80,16 +134,23 @@ class CinemaService:
         with self.db.transaction() as conn:
             conn.execute(
                 """
-                INSERT INTO cinema_tokens(id, owner_id, label, token_hash, token_preview, revoked, created_at)
-                VALUES (?, ?, ?, ?, ?, 0, ?)
+                INSERT INTO cinema_tokens(
+                    id, owner_id, label, max_generation_budget, token_hash, token_preview, revoked, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, 0, ?)
                 """,
-                (tid, req.owner_id, req.label, _hash_secret(raw_token), preview, now),
+                (tid, req.owner_id, req.label, req.max_generation_budget, _hash_secret(raw_token), preview, now),
             )
             row = conn.execute("SELECT * FROM cinema_tokens WHERE id=?", (tid,)).fetchone()
+        keys = row.keys()
         record = CinemaTokenRecord(
             id=row["id"],
             owner_id=row["owner_id"],
             label=row["label"],
+            max_generation_budget=(
+                row["max_generation_budget"]
+                if "max_generation_budget" in keys and row["max_generation_budget"]
+                else "economy"
+            ),
             token_preview=row["token_preview"],
             created_at=row["created_at"],
             revoked=bool(row["revoked"]),
@@ -99,17 +160,25 @@ class CinemaService:
     def list_cinema_tokens(self) -> list[CinemaTokenRecord]:
         with self.db.read() as conn:
             rows = conn.execute("SELECT * FROM cinema_tokens ORDER BY created_at DESC").fetchall()
-            return [
-                CinemaTokenRecord(
-                    id=r["id"],
-                    owner_id=r["owner_id"],
-                    label=r["label"],
-                    token_preview=r["token_preview"],
-                    created_at=r["created_at"],
-                    revoked=bool(r["revoked"]),
+            out: list[CinemaTokenRecord] = []
+            for r in rows:
+                keys = r.keys()
+                out.append(
+                    CinemaTokenRecord(
+                        id=r["id"],
+                        owner_id=r["owner_id"],
+                        label=r["label"],
+                        max_generation_budget=(
+                            r["max_generation_budget"]
+                            if "max_generation_budget" in keys and r["max_generation_budget"]
+                            else "economy"
+                        ),
+                        token_preview=r["token_preview"],
+                        created_at=r["created_at"],
+                        revoked=bool(r["revoked"]),
+                    )
                 )
-                for r in rows
-            ]
+            return out
 
     def revoke_cinema_token(self, token_id: str) -> bool:
         with self.db.transaction() as conn:
@@ -120,7 +189,12 @@ class CinemaService:
         if not token:
             return None
         if self.static_cinema_token and secrets.compare_digest(token, self.static_cinema_token):
-            return {"scope": "cinema", "owner_id": "cinema", "is_admin": False}
+            return {
+                "scope": "cinema",
+                "owner_id": "cinema",
+                "is_admin": False,
+                "max_generation_budget": "economy",
+            }
         digest = _hash_secret(token)
         with self.db.read() as conn:
             row = conn.execute(
@@ -129,7 +203,17 @@ class CinemaService:
             ).fetchone()
             if not row:
                 return None
-            return {"scope": "cinema", "owner_id": row["owner_id"], "is_admin": False}
+            keys = row.keys()
+            return {
+                "scope": "cinema",
+                "owner_id": row["owner_id"],
+                "is_admin": False,
+                "max_generation_budget": (
+                    row["max_generation_budget"]
+                    if "max_generation_budget" in keys and row["max_generation_budget"]
+                    else "economy"
+                ),
+            }
 
     def _assert_owner(self, record_owner: str, caller_owner_id: str, is_admin: bool) -> None:
         if is_admin:
@@ -139,17 +223,301 @@ class CinemaService:
                 f"Access denied: caller '{caller_owner_id}' cannot access resource owned by '{record_owner}'."
             )
 
+    def _assert_project_asset_isolation(
+        self,
+        arow: sqlite3.Row,
+        target_project_id: str,
+        effective_owner: str,
+        is_admin: bool,
+    ) -> None:
+        """v5 Page 3 & 15: assets from one project must NOT enter another project without permission."""
+        self._assert_owner(arow["owner_id"], effective_owner, is_admin)
+        asset_proj = arow["project_id"]
+        allowed_shared_imports = {target_project_id, f"imports-{effective_owner}", f"imports-{arow['owner_id']}"}
+        if asset_proj and asset_proj not in allowed_shared_imports:
+            raise PermissionError(
+                f"Project isolation violation: asset '{arow['id']}' belongs to project '{asset_proj}' "
+                f"and cannot be used inside project '{target_project_id}'."
+            )
+
+    # ---------- Account Rolling-Window Budgets & Owner Policies (v5 Pages 4, 5, 8) ----------
+
+    def _hydrate_account_budget(
+        self, conn: sqlite3.Connection, account_tag: str, row: sqlite3.Row | None
+    ) -> CinemaAccountBudgetRecord:
+        now_dt = utc_now()
+        window_seconds = int(row["window_seconds"]) if row else self.default_account_window_seconds
+        max_attempts = int(row["max_attempts"]) if (row and row["max_attempts"] is not None) else None
+        max_seconds = (
+            float(row["max_requested_seconds"])
+            if (row and row["max_requested_seconds"] is not None)
+            else None
+        )
+        chat_policy = str(row["chat_policy"]) if (row and row["chat_policy"]) else "strict"
+        cutoff = (now_dt - timedelta(seconds=window_seconds)).isoformat()
+        used_rows = conn.execute(
+            """
+            SELECT requested_seconds FROM cinema_take_attempts
+            WHERE account_tag=? AND status != 'released_not_sent' AND created_at >= ?
+            """,
+            (account_tag, cutoff),
+        ).fetchall()
+        used_att = len(used_rows)
+        used_sec = round(sum(float(r["requested_seconds"] or 0.0) for r in used_rows), 2)
+        unc_row = conn.execute(
+            "SELECT COUNT(*) AS cnt FROM cinema_take_attempts WHERE account_tag=? AND status='uncertain' AND reconciled=0",
+            (account_tag,),
+        ).fetchone()
+        unc_halt = bool(unc_row and int(unc_row["cnt"]) > 0)
+        rem_att = None if max_attempts is None else max(0, max_attempts - used_att)
+        rem_sec = None if max_seconds is None else round(max(0.0, max_seconds - used_sec), 2)
+        return CinemaAccountBudgetRecord(
+            account_tag=account_tag,
+            max_attempts=max_attempts,
+            window_seconds=window_seconds,
+            max_requested_seconds=max_seconds,
+            chat_policy=chat_policy,  # type: ignore[arg-type]
+            used_attempts_in_window=used_att,
+            used_requested_seconds_in_window=used_sec,
+            remaining_attempts=rem_att,
+            remaining_requested_seconds=rem_sec,
+            uncertain_halt=unc_halt,
+            updated_by=row["updated_by"] if row else "default",
+            updated_at=row["updated_at"] if row else now_dt.isoformat(),
+        )
+
+    def set_account_budget(self, account_tag: str, req: CinemaAccountBudgetRequest) -> CinemaAccountBudgetRecord:
+        acct = (account_tag or "default").strip() or "default"
+        now = iso_now()
+        with self.db.transaction() as conn:
+            conn.execute(
+                """
+                INSERT INTO cinema_account_budgets(
+                    account_tag, max_attempts, window_seconds, max_requested_seconds,
+                    chat_policy, updated_by, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(account_tag) DO UPDATE SET
+                    max_attempts=excluded.max_attempts,
+                    window_seconds=excluded.window_seconds,
+                    max_requested_seconds=excluded.max_requested_seconds,
+                    chat_policy=excluded.chat_policy,
+                    updated_by=excluded.updated_by,
+                    updated_at=excluded.updated_at
+                """,
+                (
+                    acct,
+                    req.max_attempts,
+                    req.window_seconds,
+                    req.max_requested_seconds,
+                    req.chat_policy,
+                    req.updated_by,
+                    now,
+                ),
+            )
+            row = conn.execute("SELECT * FROM cinema_account_budgets WHERE account_tag=?", (acct,)).fetchone()
+            return self._hydrate_account_budget(conn, acct, row)
+
+    def get_account_budget(self, account_tag: str) -> CinemaAccountBudgetRecord:
+        acct = (account_tag or "default").strip() or "default"
+        with self.db.read() as conn:
+            row = conn.execute("SELECT * FROM cinema_account_budgets WHERE account_tag=?", (acct,)).fetchone()
+            return self._hydrate_account_budget(conn, acct, row)
+
+    def list_account_budgets(self) -> list[CinemaAccountBudgetRecord]:
+        with self.db.read() as conn:
+            rows = conn.execute("SELECT * FROM cinema_account_budgets ORDER BY account_tag ASC").fetchall()
+            return [self._hydrate_account_budget(conn, r["account_tag"], r) for r in rows]
+
+    def update_project_policy(
+        self,
+        project_id: str,
+        req: CinemaProjectPolicyUpdateRequest,
+    ) -> CinemaProjectRecord:
+        """Owner-only budget/regen/chat policy update. NEVER resets consumed project counters (v5 Page 4 & 8)."""
+        now = iso_now()
+        with self.db.transaction() as conn:
+            prow = conn.execute("SELECT * FROM cinema_projects WHERE id=?", (project_id,)).fetchone()
+            if not prow:
+                raise ValueError(f"Cinema project '{project_id}' not found.")
+            pkeys = prow.keys()
+            cur_budget = (
+                prow["generation_budget"]
+                if "generation_budget" in pkeys and prow["generation_budget"]
+                else "economy"
+            )
+            cur_regen = bool(prow["allow_regeneration"]) if "allow_regeneration" in pkeys else False
+            cur_chat = bool(prow["allow_uncontrolled_chat"]) if "allow_uncontrolled_chat" in pkeys else False
+            cur_acct = prow["account_tag"] if "account_tag" in pkeys and prow["account_tag"] else "default"
+
+            new_budget = req.generation_budget if req.generation_budget is not None else cur_budget
+            new_regen = req.allow_regeneration if req.allow_regeneration is not None else cur_regen
+            new_chat = req.allow_uncontrolled_chat if req.allow_uncontrolled_chat is not None else cur_chat
+            new_acct = req.account_tag if req.account_tag is not None else cur_acct
+
+            if new_budget == "zero":
+                new_regen = False
+                new_chat = False
+            elif new_budget == "economy":
+                new_regen = False
+
+            max_att = int(CINEMA_GENERATION_BUDGET_POLICIES[new_budget]["max_attempts"])
+            conn.execute(
+                """
+                UPDATE cinema_projects
+                SET generation_budget=?, max_generative_takes=?, allow_regeneration=?,
+                    allow_uncontrolled_chat=?, account_tag=?, updated_at=?
+                WHERE id=?
+                """,
+                (new_budget, max_att, 1 if new_regen else 0, 1 if new_chat else 0, new_acct, now, project_id),
+            )
+            self.db._insert_message(
+                conn,
+                sender_id=req.updated_by,
+                recipient_id=None,
+                kind="system",
+                content=(
+                    f"Owner updated Cinema policy for {project_id}: budget={new_budget}, "
+                    f"allow_regen={new_regen}, allow_chat={new_chat}, account={new_acct} (consumed history preserved)."
+                ),
+            )
+            updated = conn.execute("SELECT * FROM cinema_projects WHERE id=?", (project_id,)).fetchone()
+            return self._hydrate_project(conn, updated)
+
+    # ---------- Usage Meter Observations (v5 Page 6) ----------
+
+    def record_usage_observation(self, req: CinemaUsageObservationRequest) -> CinemaUsageObservationRecord:
+        """Log before/after/standalone account usage indicator. Unknown/concurrent delta stays None."""
+        oid = short_id("uobs")
+        now = iso_now()
+        attributed_delta: float | None = None
+        with self.db.transaction() as conn:
+            if (
+                req.phase == "after"
+                and (req.take_attempt_id or req.project_id)
+                and req.indicator_value is not None
+                and not req.concurrent_usage_detected
+                and req.counter_updated is not False
+            ):
+                if req.take_attempt_id:
+                    before_row = conn.execute(
+                        """
+                        SELECT indicator_value FROM cinema_usage_observations
+                        WHERE take_attempt_id=? AND phase='before' AND indicator_value IS NOT NULL
+                        ORDER BY observed_at DESC LIMIT 1
+                        """,
+                        (req.take_attempt_id,),
+                    ).fetchone()
+                else:
+                    before_row = conn.execute(
+                        """
+                        SELECT indicator_value FROM cinema_usage_observations
+                        WHERE account_tag=? AND project_id=? AND phase='before' AND indicator_value IS NOT NULL
+                        ORDER BY observed_at DESC LIMIT 1
+                        """,
+                        (req.account_tag, req.project_id),
+                    ).fetchone()
+                if before_row and before_row["indicator_value"] is not None:
+                    delta = round(float(req.indicator_value) - float(before_row["indicator_value"]), 4)
+                    # If counter did not change and counter_updated wasn't explicitly confirmed, keep delta unknown
+                    if delta != 0.0 or req.counter_updated is True:
+                        attributed_delta = delta
+            conn.execute(
+                """
+                INSERT INTO cinema_usage_observations(
+                    id, account_tag, project_id, take_attempt_id, phase, window_type,
+                    indicator_value, indicator_unit, concurrent_usage_detected,
+                    counter_updated, attributed_delta, raw_output, observed_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    oid,
+                    req.account_tag,
+                    req.project_id,
+                    req.take_attempt_id,
+                    req.phase,
+                    req.window_type,
+                    req.indicator_value,
+                    req.indicator_unit,
+                    1 if req.concurrent_usage_detected else 0,
+                    None if req.counter_updated is None else (1 if req.counter_updated else 0),
+                    attributed_delta,
+                    req.raw_output,
+                    now,
+                ),
+            )
+            row = conn.execute("SELECT * FROM cinema_usage_observations WHERE id=?", (oid,)).fetchone()
+        return self._row_to_usage_obs(row)
+
+    def list_usage_observations(
+        self, account_tag: str | None = None, project_id: str | None = None, limit: int = 50
+    ) -> list[CinemaUsageObservationRecord]:
+        with self.db.read() as conn:
+            clauses: list[str] = []
+            params: list[Any] = []
+            if account_tag:
+                clauses.append("account_tag=?")
+                params.append(account_tag)
+            if project_id:
+                clauses.append("project_id=?")
+                params.append(project_id)
+            where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+            params.append(max(1, min(int(limit), 200)))
+            rows = conn.execute(
+                f"SELECT * FROM cinema_usage_observations {where} ORDER BY observed_at DESC LIMIT ?",
+                tuple(params),
+            ).fetchall()
+            return [self._row_to_usage_obs(r) for r in rows]
+
+    # ---------- Project Archive Search (v5 Page 3: Strict Project Isolation) ----------
+
+    def search_project_archive(
+        self,
+        project_id: str,
+        kind: str | None = None,
+        caller_owner_id: str = "admin",
+        is_admin: bool = True,
+    ) -> list[MediaAssetRecord]:
+        """Return ONLY complete assets belonging strictly to this project (never cross-project)."""
+        with self.db.read() as conn:
+            prow = conn.execute("SELECT owner_id FROM cinema_projects WHERE id=?", (project_id,)).fetchone()
+            if not prow:
+                raise ValueError(f"Cinema project '{project_id}' not found.")
+            self._assert_owner(prow["owner_id"], caller_owner_id, is_admin)
+            if kind:
+                rows = conn.execute(
+                    "SELECT * FROM media_assets WHERE project_id=? AND status='complete' AND kind=? ORDER BY created_at DESC",
+                    (project_id, kind),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM media_assets WHERE project_id=? AND status='complete' ORDER BY created_at DESC",
+                    (project_id,),
+                ).fetchall()
+            return [self._row_to_asset(r) for r in rows]
+
     # ---------- Row Mappers ----------
 
+    def _row_to_usage_obs(self, row: sqlite3.Row) -> CinemaUsageObservationRecord:
+        return CinemaUsageObservationRecord(
+            id=row["id"],
+            account_tag=row["account_tag"],
+            project_id=row["project_id"],
+            take_attempt_id=row["take_attempt_id"],
+            phase=row["phase"],
+            window_type=row["window_type"],
+            indicator_value=float(row["indicator_value"]) if row["indicator_value"] is not None else None,
+            indicator_unit=row["indicator_unit"],
+            concurrent_usage_detected=bool(row["concurrent_usage_detected"]),
+            counter_updated=None if row["counter_updated"] is None else bool(row["counter_updated"]),
+            attributed_delta=float(row["attributed_delta"]) if row["attributed_delta"] is not None else None,
+            raw_output=row["raw_output"],
+            observed_at=row["observed_at"],
+        )
+
     def _row_to_asset(self, row: sqlite3.Row) -> MediaAssetRecord:
-        meta: dict[str, Any] = {}
-        if row["metadata_json"]:
-            try:
-                parsed = json.loads(row["metadata_json"])
-                if isinstance(parsed, dict):
-                    meta = parsed
-            except (ValueError, TypeError):
-                meta = {}
+        meta = _jload(row["metadata_json"], {})
+        if not isinstance(meta, dict):
+            meta = {}
         return MediaAssetRecord(
             id=row["id"],
             project_id=row["project_id"],
@@ -173,12 +541,6 @@ class CinemaService:
         )
 
     def _row_to_revision(self, row: sqlite3.Row) -> CinemaRevisionRecord:
-        edit_spec = None
-        if row["edit_spec_json"]:
-            try:
-                edit_spec = json.loads(row["edit_spec_json"])
-            except (ValueError, TypeError):
-                edit_spec = None
         return CinemaRevisionRecord(
             id=row["id"],
             project_id=row["project_id"],
@@ -186,25 +548,87 @@ class CinemaService:
             version_number=int(row["version_number"] or 1),
             mode=row["mode"],
             instruction=row["instruction"],
-            edit_spec=edit_spec,
+            edit_spec=_jload(row["edit_spec_json"], None),
             status=row["status"],
             final_asset_id=row["final_asset_id"],
             created_at=row["created_at"],
             updated_at=row["updated_at"],
         )
 
+    def _row_to_timeline_segment(self, row: sqlite3.Row) -> CinemaTimelineSegmentRecord:
+        return CinemaTimelineSegmentRecord(
+            id=row["id"],
+            project_id=row["project_id"],
+            revision_id=row["revision_id"],
+            seq_index=int(row["seq_index"]),
+            title=row["title"],
+            segment_type=row["segment_type"],
+            timeline_start_sec=float(row["timeline_start_sec"]),
+            timeline_end_sec=float(row["timeline_end_sec"]),
+            source_shot_id=row["source_shot_id"],
+            source_take_id=row["source_take_id"],
+            source_asset_id=row["source_asset_id"],
+            source_in_sec=float(row["source_in_sec"] or 0.0),
+            source_out_sec=float(row["source_out_sec"] or 0.0),
+            crop_transform=_jload(row["crop_transform_json"], None),
+            editable_layer_key=row["editable_layer_key"],
+            reused_from_archive=bool(row["reused_from_archive"]),
+            audio_source=row["audio_source"] or "original",
+            created_at=row["created_at"],
+            updated_at=row["updated_at"],
+        )
+
+    def _row_to_editable_layer(self, row: sqlite3.Row) -> CinemaEditableLayerRecord:
+        return CinemaEditableLayerRecord(
+            id=row["id"],
+            project_id=row["project_id"],
+            revision_id=row["revision_id"],
+            layer_key=row["layer_key"],
+            layer_type=row["layer_type"],
+            content=_jload(row["content_json"], {}),
+            code_asset_id=row["code_asset_id"],
+            dependency_versions=_jload(row["dependency_versions_json"], {}),
+            font_versions=_jload(row["font_versions_json"], {}),
+            created_at=row["created_at"],
+            updated_at=row["updated_at"],
+        )
+
+    def _row_to_take_attempt(self, row: sqlite3.Row) -> CinemaTakeAttemptRecord:
+        return CinemaTakeAttemptRecord(
+            id=row["id"],
+            project_id=row["project_id"],
+            shot_id=row["shot_id"],
+            revision_id=row["revision_id"],
+            account_tag=row["account_tag"],
+            node_id=row["node_id"],
+            operation_type=row["operation_type"],
+            control_path=row["control_path"],
+            requested_seconds=float(row["requested_seconds"] or 0.0),
+            delivered_seconds=float(row["delivered_seconds"]) if row["delivered_seconds"] is not None else None,
+            input_video_seconds=float(row["input_video_seconds"] or 0.0),
+            permit_consumed=bool(row["permit_consumed"]),
+            permit_consumed_at=row["permit_consumed_at"],
+            provider_job_id=row["provider_job_id"],
+            chat_message_id=row["chat_message_id"],
+            internal_execution_count=(
+                int(row["internal_execution_count"]) if row["internal_execution_count"] is not None else None
+            ),
+            status=row["status"],
+            provider_refunded=bool(row["provider_refunded"]),
+            refund_note=row["refund_note"],
+            reconciled=bool(row["reconciled"]),
+            reconciled_by=row["reconciled_by"],
+            reconciled_notes=row["reconciled_notes"],
+            asset_id=row["asset_id"],
+            asset_sha256=row["asset_sha256"],
+            created_at=row["created_at"],
+            updated_at=row["updated_at"],
+        )
+
     def _row_to_shot(self, conn: sqlite3.Connection, row: sqlite3.Row) -> CinemaShotRecord:
+        keys = row.keys()
         trow = conn.execute("SELECT status FROM tasks WHERE id=?", (row["task_id"],)).fetchone()
         tstatus = trow["status"] if trow else "pending"
-
-        def _jload(val: str | None, default: Any) -> Any:
-            if not val:
-                return default
-            try:
-                return json.loads(val)
-            except (ValueError, TypeError):
-                return default
-
         return CinemaShotRecord(
             id=row["id"],
             project_id=row["project_id"],
@@ -218,6 +642,11 @@ class CinemaService:
             duration_sec=float(row["duration_sec"]),
             engine=row["engine"],
             quality_tier=row["quality_tier"],
+            render_stage=row["render_stage"] if "render_stage" in keys and row["render_stage"] else "final",
+            operation_type=row["operation_type"] if "operation_type" in keys and row["operation_type"] else "generate",
+            requested_seconds=float(row["requested_seconds"]) if "requested_seconds" in keys and row["requested_seconds"] is not None else float(row["duration_sec"]),
+            reused_asset_id=row["reused_asset_id"] if "reused_asset_id" in keys else None,
+            manual_prompt=row["manual_prompt"] if "manual_prompt" in keys else None,
             phase=row["phase"],
             status=tstatus,
             depends_on_shot_ids=_jload(row["depends_on_shot_ids_json"], []),
@@ -233,11 +662,7 @@ class CinemaService:
                 else CINEMA_MAX_GENERATIVE_TAKES
             ),
             code_fix_count=int(row["code_fix_count"] or 0),
-            max_code_fixes=(
-                int(row["max_code_fixes"])
-                if row["max_code_fixes"] is not None
-                else 3
-            ),
+            max_code_fixes=(int(row["max_code_fixes"]) if row["max_code_fixes"] is not None else 3),
             asset_id=row["asset_id"],
             asset_version=int(row["asset_version"] or 0),
             preview_asset_id=row["preview_asset_id"],
@@ -257,28 +682,41 @@ class CinemaService:
         )
 
     def _hydrate_project(self, conn: sqlite3.Connection, row: sqlite3.Row) -> CinemaProjectRecord:
+        keys = row.keys()
+        pid = row["id"]
         rev_rows = conn.execute(
             "SELECT * FROM cinema_revisions WHERE project_id=? ORDER BY version_number ASC",
-            (row["id"],),
+            (pid,),
         ).fetchall()
         shot_rows = conn.execute(
             "SELECT * FROM cinema_shots WHERE project_id=? ORDER BY seq_index ASC, created_at ASC",
-            (row["id"],),
+            (pid,),
         ).fetchall()
-        edit_spec = None
-        if row["edit_spec_json"]:
-            try:
-                edit_spec = json.loads(row["edit_spec_json"])
-            except (ValueError, TypeError):
-                edit_spec = None
-        refs: list[str] = []
-        if row["reference_asset_ids_json"]:
-            try:
-                refs = json.loads(row["reference_asset_ids_json"])
-            except (ValueError, TypeError):
-                refs = []
+        seg_rows = conn.execute(
+            "SELECT * FROM cinema_timeline_segments WHERE project_id=? ORDER BY seq_index ASC, created_at ASC",
+            (pid,),
+        ).fetchall()
+        layer_rows = conn.execute(
+            "SELECT * FROM cinema_editable_layers WHERE project_id=? ORDER BY created_at ASC",
+            (pid,),
+        ).fetchall()
+        att_rows = conn.execute(
+            "SELECT * FROM cinema_take_attempts WHERE project_id=? ORDER BY created_at ASC",
+            (pid,),
+        ).fetchall()
+
+        gen_budget = (
+            row["generation_budget"]
+            if "generation_budget" in keys and row["generation_budget"]
+            else "economy"
+        )
+        acct = row["account_tag"] if "account_tag" in keys and row["account_tag"] else "default"
+        budget_status = self.db.compute_cinema_budget_status(conn, pid, account_tag=acct)
+        metering = self.db.compute_cinema_metering(conn, pid, account_tag=acct)
+        tier = row["quality_tier"] or "pro"
+
         return CinemaProjectRecord(
-            id=row["id"],
+            id=pid,
             goal_id=row["goal_id"],
             owner_id=row["owner_id"],
             idempotency_key=row["idempotency_key"],
@@ -288,18 +726,32 @@ class CinemaService:
             duration_sec=float(row["duration_sec"]),
             aspect_ratio=row["aspect_ratio"],
             fps=int(row["fps"]),
-            quality_tier=row["quality_tier"],
+            quality=tier,
+            quality_tier=tier,
+            generation_budget=gen_budget,
+            account_tag=acct,
+            allow_regeneration=bool(row["allow_regeneration"]) if "allow_regeneration" in keys else False,
+            allow_uncontrolled_chat=bool(row["allow_uncontrolled_chat"]) if "allow_uncontrolled_chat" in keys else False,
+            control_path=metering["control_path"],
             engine_override=row["engine_override"],
             status=row["status"],
             waiting_reason=row["waiting_reason"],
             current_revision_id=row["current_revision_id"],
             base_asset_id=row["base_asset_id"],
             final_asset_id=row["final_asset_id"],
-            max_generative_takes=int(row["max_generative_takes"] or CINEMA_MAX_GENERATIVE_TAKES),
-            reference_asset_ids=refs,
-            edit_spec=edit_spec,
+            max_generative_takes=int(
+                CINEMA_GENERATION_BUDGET_POLICIES.get(gen_budget, CINEMA_GENERATION_BUDGET_POLICIES["economy"])["max_attempts"]
+            ),
+            reference_asset_ids=_jload(row["reference_asset_ids_json"], []),
+            edit_spec=_jload(row["edit_spec_json"], None),
+            plan_summary=_jload(row["plan_summary_json"], None) if "plan_summary_json" in keys else None,
             shots=[self._row_to_shot(conn, sr) for sr in shot_rows],
             revisions=[self._row_to_revision(rr) for rr in rev_rows],
+            timeline_segments=[self._row_to_timeline_segment(sg) for sg in seg_rows],
+            editable_layers=[self._row_to_editable_layer(lr) for lr in layer_rows],
+            take_attempts=[self._row_to_take_attempt(ar) for ar in att_rows],
+            metering=metering,
+            budget_status=budget_status,
             created_at=row["created_at"],
             updated_at=row["updated_at"],
         )
@@ -311,8 +763,33 @@ class CinemaService:
         req: CinemaGenerateRequest,
         caller_owner_id: str = "admin",
         is_admin: bool = True,
+        token_max_budget: str = "economy",
     ) -> CinemaProjectRecord:
         effective_owner = (req.owner_id if (is_admin and req.owner_id) else caller_owner_id) or "admin"
+
+        # v5 Page 8: Only owner/admin can raise generation_budget above token ceiling or authorize regen/chat!
+        if not is_admin:
+            max_rank = CINEMA_BUDGET_RANK.get(token_max_budget, 1)
+            req_rank = CINEMA_BUDGET_RANK.get(req.generation_budget, 1)
+            if req_rank > max_rank:
+                raise PermissionError(
+                    f"Scoped Cinema client cannot request generation_budget='{req.generation_budget}' "
+                    f"(owner ceiling is '{token_max_budget}'). Only the owner can raise budget."
+                )
+            if req.allow_uncontrolled_chat:
+                raise PermissionError(
+                    "Only the owner can authorize uncontrolled chat-mode video consumption."
+                )
+            if req.allow_regeneration:
+                raise PermissionError(
+                    "Only the owner can authorize conditional video regeneration."
+                )
+
+        allow_regen = bool(req.allow_regeneration) if req.generation_budget in ("balanced", "cinematic") else False
+        allow_chat = bool(req.allow_uncontrolled_chat) if req.generation_budget != "zero" else False
+        budget_policy = CINEMA_GENERATION_BUDGET_POLICIES[req.generation_budget]
+        max_takes = int(budget_policy["max_attempts"])
+
         fp = _request_fingerprint(
             {
                 "mode": "generate",
@@ -321,6 +798,7 @@ class CinemaService:
                 "aspect_ratio": req.aspect_ratio,
                 "fps": req.fps,
                 "quality_tier": req.quality_tier,
+                "generation_budget": req.generation_budget,
                 "engine_override": req.engine_override,
                 "reference_asset_ids": req.reference_asset_ids,
             }
@@ -344,12 +822,12 @@ class CinemaService:
             rev_id = short_id("rev")
             title = (req.title or req.prompt.strip()[:72]).strip()
 
-            # Verify referenced assets belong to caller (when provided)
+            # Verify referenced assets belong to caller and respect project isolation (v5 Page 3)
             for aid in req.reference_asset_ids:
-                arow = conn.execute("SELECT owner_id, status FROM media_assets WHERE id=?", (aid,)).fetchone()
+                arow = conn.execute("SELECT * FROM media_assets WHERE id=?", (aid,)).fetchone()
                 if not arow:
                     raise ValueError(f"Reference asset '{aid}' not found.")
-                self._assert_owner(arow["owner_id"], effective_owner, is_admin)
+                self._assert_project_asset_isolation(arow, pid, effective_owner, is_admin)
                 if arow["status"] != "complete":
                     raise ValueError(f"Reference asset '{aid}' is not complete (status='{arow['status']}').")
 
@@ -366,11 +844,13 @@ class CinemaService:
                 """
                 INSERT INTO cinema_projects(
                     id, goal_id, owner_id, idempotency_key, request_hash, title, prompt,
-                    mode, duration_sec, aspect_ratio, fps, quality_tier, engine_override,
-                    status, waiting_reason, current_revision_id, base_asset_id, final_asset_id,
-                    max_generative_takes, reference_asset_ids_json, edit_spec_json,
+                    mode, duration_sec, aspect_ratio, fps, quality_tier, generation_budget,
+                    account_tag, allow_regeneration, allow_uncontrolled_chat,
+                    engine_override, status, waiting_reason, current_revision_id,
+                    base_asset_id, final_asset_id, max_generative_takes,
+                    reference_asset_ids_json, edit_spec_json, plan_summary_json,
                     created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'generate', ?, ?, ?, ?, ?, 'planning', NULL, ?, NULL, NULL, ?, ?, NULL, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'generate', ?, ?, ?, ?, ?, ?, ?, ?, ?, 'planning', NULL, ?, NULL, NULL, ?, ?, NULL, NULL, ?, ?)
                 """,
                 (
                     pid,
@@ -384,9 +864,13 @@ class CinemaService:
                     req.aspect_ratio,
                     req.fps,
                     req.quality_tier,
+                    req.generation_budget,
+                    req.account_tag,
+                    1 if allow_regen else 0,
+                    1 if allow_chat else 0,
                     req.engine_override,
                     rev_id,
-                    req.max_generative_takes,
+                    max_takes,
                     json.dumps(req.reference_asset_ids),
                     now,
                     now,
@@ -411,10 +895,15 @@ class CinemaService:
                     "duration_sec": req.duration_sec,
                     "aspect_ratio": req.aspect_ratio,
                     "fps": req.fps,
+                    "quality": req.quality_tier,
                     "quality_tier": req.quality_tier,
+                    "generation_budget": req.generation_budget,
+                    "account_tag": req.account_tag,
                     "engine_override": req.engine_override,
                     "reference_asset_ids": req.reference_asset_ids,
-                    "max_generative_takes": req.max_generative_takes,
+                    "max_attempts": max_takes,
+                    "max_requested_seconds": budget_policy["max_requested_seconds"],
+                    "max_regenerations": budget_policy["max_regenerations"],
                 },
                 ensure_ascii=False,
             )
@@ -432,8 +921,9 @@ class CinemaService:
                 recipient_id=None,
                 kind="system",
                 content=(
-                    f"@coordinator New Cinema project {pid} ({req.quality_tier}, {req.duration_sec}s, {req.aspect_ratio}): "
-                    f"{title}. Plan storyboard & engines via cinema-plan."
+                    f"@coordinator New Cinema v5 project {pid} "
+                    f"(quality={req.quality_tier}, budget={req.generation_budget}, {req.duration_sec}s, {req.aspect_ratio}): "
+                    f"{title}. Search archive, plan timeline & takes via cinema-plan."
                 ),
             )
             row = conn.execute("SELECT * FROM cinema_projects WHERE id=?", (pid,)).fetchone()
@@ -445,9 +935,18 @@ class CinemaService:
         caller_owner_id: str = "admin",
         is_admin: bool = True,
     ) -> CinemaProjectRecord:
-        """Non-destructive frame-exact edit creating a new revision while preserving base assets."""
+        """Non-destructive frame-exact edit creating a new revision on the SAME project (v5 Page 4 & 13).
+
+        NEVER resets project generation budget counters or grants fresh generation quota!
+        """
         effective_owner = (req.owner_id if (is_admin and req.owner_id) else caller_owner_id) or "admin"
         frame_window = compute_edit_frame_window(req.start_sec, req.end_sec, fps=req.fps)
+        edit_layer = (req.edit_layer or ("subtitle" if req.subtitle_only else "auto")).lower()
+        is_non_generative_layer = (
+            req.subtitle_only
+            or edit_layer in NON_GENERATIVE_EDIT_LAYERS
+            or bool(req.editable_layer_key)
+        )
         fp = _request_fingerprint(
             {
                 "mode": "edit",
@@ -461,6 +960,9 @@ class CinemaService:
                 "keep_original_audio": req.keep_original_audio,
                 "locked_elements": req.locked_elements,
                 "subtitle_only": req.subtitle_only,
+                "edit_layer": edit_layer,
+                "editable_layer_key": req.editable_layer_key,
+                "layer_patch": req.layer_patch,
                 "quality_tier": req.quality_tier,
                 "engine_override": req.engine_override,
             }
@@ -498,19 +1000,31 @@ class CinemaService:
                 arow = conn.execute("SELECT * FROM media_assets WHERE id=?", (base_asset_id,)).fetchone()
                 if not arow:
                     raise ValueError(f"Base asset '{base_asset_id}' not found.")
-                self._assert_owner(arow["owner_id"], effective_owner, is_admin)
+                if proj_row:
+                    self._assert_project_asset_isolation(arow, proj_row["id"], effective_owner, is_admin)
+                else:
+                    self._assert_owner(arow["owner_id"], effective_owner, is_admin)
                 if arow["status"] != "complete":
                     raise ValueError(f"Base asset '{base_asset_id}' is not complete (status='{arow['status']}').")
             elif not proj_row:
                 raise ValueError("video_edit requires either project_id or base_asset_id.")
 
-            # Determine edit engine: subtitle_only strictly uses ffmpeg_master (0 generative calls to Muse!)
-            if req.subtitle_only:
+            # Determine edit engine: price/text/subtitle/logo/overlay/color_mask NEVER touch video generator!
+            if req.subtitle_only or edit_layer in ("subtitle", "overlay", "color_mask"):
                 engine = "ffmpeg_master"
+                is_generative_edit = False
+            elif edit_layer == "price_text" or (req.editable_layer_key and edit_layer != "generative"):
+                engine = "motion_code"
+                is_generative_edit = False
+            elif edit_layer == "generative" or req.engine_override == "muse_cinema":
+                engine = "muse_cinema"
+                is_generative_edit = True
             elif req.engine_override:
                 engine = req.engine_override
+                is_generative_edit = engine in ("muse_cinema", "hybrid")
             else:
                 engine = "ffmpeg_master"
+                is_generative_edit = False
 
             tier = req.quality_tier or (proj_row["quality_tier"] if proj_row else "pro")
             edit_spec = {
@@ -521,6 +1035,9 @@ class CinemaService:
                 "keep_original_audio": req.keep_original_audio,
                 "locked_elements": list(req.locked_elements),
                 "subtitle_only": req.subtitle_only,
+                "edit_layer": edit_layer,
+                "editable_layer_key": req.editable_layer_key,
+                "layer_patch": req.layer_patch,
                 "allow_expand_window": req.allow_expand_window,
                 "locked_segments": [
                     {"start_sec": 0.0, "end_sec": req.start_sec},
@@ -533,6 +1050,7 @@ class CinemaService:
                 pid = short_id("cin")
                 gid = short_id("goal")
                 title = f"Edit: {req.instruction.strip()[:60]}"
+                gen_budget = "zero" if is_non_generative_layer else "economy"
                 conn.execute(
                     """
                     INSERT INTO goals(
@@ -548,11 +1066,13 @@ class CinemaService:
                     """
                     INSERT INTO cinema_projects(
                         id, goal_id, owner_id, idempotency_key, request_hash, title, prompt,
-                        mode, duration_sec, aspect_ratio, fps, quality_tier, engine_override,
-                        status, waiting_reason, current_revision_id, base_asset_id, final_asset_id,
-                        max_generative_takes, reference_asset_ids_json, edit_spec_json,
+                        mode, duration_sec, aspect_ratio, fps, quality_tier, generation_budget,
+                        account_tag, allow_regeneration, allow_uncontrolled_chat,
+                        engine_override, status, waiting_reason, current_revision_id,
+                        base_asset_id, final_asset_id, max_generative_takes,
+                        reference_asset_ids_json, edit_spec_json, plan_summary_json,
                         created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 'edit', ?, '16:9', ?, ?, ?, 'producing', NULL, ?, ?, NULL, ?, '[]', ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 'edit', ?, '16:9', ?, ?, ?, 'default', 0, 0, ?, 'producing', NULL, ?, ?, NULL, ?, '[]', ?, NULL, ?, ?)
                     """,
                     (
                         pid,
@@ -565,10 +1085,11 @@ class CinemaService:
                         max(2.0, req.end_sec),
                         req.fps,
                         tier,
+                        gen_budget,
                         engine,
                         rev_id,
                         base_asset_id,
-                        CINEMA_MAX_GENERATIVE_TAKES,
+                        int(CINEMA_GENERATION_BUDGET_POLICIES[gen_budget]["max_attempts"]),
                         json.dumps(edit_spec),
                         now,
                         now,
@@ -583,6 +1104,8 @@ class CinemaService:
                 ).fetchone()
                 version_number = int(max_ver_row["mv"] or 0) + 1
                 rev_id = short_id("rev")
+                # v5 Page 4 & 13: NEVER reset generation_budget, max_generative_takes, or consumed attempts!
+                # Preserve previous approved final_asset_id so it stays usable if edit hits waiting_for_budget!
                 conn.execute(
                     "UPDATE goals SET status='active', updated_at=? WHERE id=?",
                     (now, gid),
@@ -606,23 +1129,92 @@ class CinemaService:
                     ),
                 )
 
+            # Update editable layer record if targeting a reusable layer (v5 Page 13)
+            if req.editable_layer_key:
+                existing_layer = conn.execute(
+                    "SELECT * FROM cinema_editable_layers WHERE project_id=? AND layer_key=? ORDER BY created_at DESC LIMIT 1",
+                    (pid, req.editable_layer_key),
+                ).fetchone()
+                merged_content = {
+                    **(_jload(existing_layer["content_json"], {}) if existing_layer else {}),
+                    **(req.layer_patch or {"instruction": req.instruction}),
+                }
+                conn.execute(
+                    """
+                    INSERT INTO cinema_editable_layers(
+                        id, project_id, revision_id, layer_key, layer_type, content_json,
+                        code_asset_id, dependency_versions_json, font_versions_json, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        short_id("lyr"),
+                        pid,
+                        rev_id,
+                        req.editable_layer_key,
+                        existing_layer["layer_type"] if existing_layer else ("price" if edit_layer == "price_text" else "text"),
+                        json.dumps(merged_content, ensure_ascii=False),
+                        existing_layer["code_asset_id"] if existing_layer else None,
+                        existing_layer["dependency_versions_json"] if existing_layer else "{}",
+                        existing_layer["font_versions_json"] if existing_layer else "{}",
+                        now,
+                        now,
+                    ),
+                )
+
+            # Re-check BOTH project & account budgets if generative edit is requested (v5 Page 13)
+            req_sec = float(req.requested_seconds or min(CINEMA_MAX_SINGLE_CLIP_SECONDS, max(1.0, req.end_sec - req.start_sec)))
+            edit_waiting_reason: str | None = None
+            rev_status = "producing"
+            if is_generative_edit:
+                bstatus = self.db.compute_cinema_budget_status(conn, pid)
+                if bstatus["uncertain_halt"]:
+                    edit_waiting_reason = "waiting_for_reconciliation"
+                    rev_status = "waiting_for_reconciliation"
+                elif bstatus["effective_remaining_attempts"] <= 0 or bstatus["effective_remaining_seconds"] < req_sec:
+                    edit_waiting_reason = f"waiting_for_budget:{bstatus['generation_budget']}"
+                    rev_status = "waiting_for_budget"
+                    conn.execute(
+                        "UPDATE cinema_projects SET status='waiting_for_budget', waiting_reason=?, updated_at=? WHERE id=?",
+                        (edit_waiting_reason, now, pid),
+                    )
+
             conn.execute(
                 """
                 INSERT INTO cinema_revisions(
                     id, project_id, parent_revision_id, version_number, mode, instruction,
                     edit_spec_json, status, final_asset_id, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, 'edit', ?, ?, 'producing', NULL, ?, ?)
+                ) VALUES (?, ?, ?, ?, 'edit', ?, ?, ?, NULL, ?, ?)
                 """,
-                (rev_id, pid, parent_rev_id, version_number, req.instruction, json.dumps(edit_spec), now, now),
+                (rev_id, pid, parent_rev_id, version_number, req.instruction, json.dumps(edit_spec), rev_status, now, now),
             )
 
-            # Create a single scoped non-destructive video_edit task + shot row
             shot_id = short_id("shot")
             task_id = short_id("task")
             policy = CINEMA_TIER_POLICIES.get(tier, CINEMA_TIER_POLICIES["pro"])
             max_code_fixes = int(policy["max_code_fixes"])
-            initial_phase = "waiting_for_renderer" if engine == "ffmpeg_master" else "rendering"
-            req_caps = ["ffmpeg_code"] if engine == "ffmpeg_master" else ["video_edit"]
+            if edit_waiting_reason:
+                initial_phase = "waiting_for_budget" if "budget" in edit_waiting_reason else "waiting_for_reconciliation"
+                task_kind = "video_edit"
+                req_caps = ["video_gen", "video_edit"]
+                pref_provider = "muse"
+            elif engine == "motion_code":
+                initial_phase = "authoring"
+                task_kind = "video_code"
+                req_caps = ["ffmpeg_code"] if tier == "standard" else []
+                pref_provider = "muse" if tier == "standard" else "antigravity"
+            elif engine == "ffmpeg_master":
+                initial_phase = "waiting_for_renderer"
+                task_kind = "video_edit"
+                req_caps = ["ffmpeg_code"]
+                pref_provider = "muse" if tier in ("standard", "pro") else None
+            else:
+                initial_phase = "rendering"
+                task_kind = "video_edit"
+                req_caps = ["video_gen", "video_edit"]
+                pref_provider = "muse"
+
+            bstatus_now = self.db.compute_cinema_budget_status(conn, pid)
+            proj_max_gen = int(bstatus_now["project_cap"]["max_attempts"])
             cinema_meta = {
                 "project_id": pid,
                 "revision_id": rev_id,
@@ -630,12 +1222,18 @@ class CinemaService:
                 "engine": engine,
                 "quality_tier": tier,
                 "phase": initial_phase,
+                "waiting_reason": edit_waiting_reason,
+                "operation_type": "generative_edit" if is_generative_edit else "generate",
+                "requested_seconds": req_sec if is_generative_edit else 0.0,
+                "render_stage": "final",
                 "is_final_cut": True,
                 "subtitle_only": req.subtitle_only,
+                "edit_layer": edit_layer,
+                "editable_layer_key": req.editable_layer_key,
                 "edit_window": edit_spec,
                 "base_asset_id": base_asset_id,
                 "max_code_fixes": max_code_fixes,
-                "max_generative_takes": 0 if req.subtitle_only else CINEMA_MAX_GENERATIVE_TAKES,
+                "max_generative_takes": 0 if not is_generative_edit else proj_max_gen,
                 "code_fix_count": 0,
                 "gen_take_count": 0,
                 "asset_version": 0,
@@ -653,14 +1251,15 @@ class CinemaService:
                     review_round, coder_reject_cycles, coordinator_interventions, resolution_mode, vote_summary_json,
                     branch_name, result_summary, feedback, lease_expires_at, cinema_meta_json,
                     created_by, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, 'medium', 'video_edit', 1, 80, 'pending', '[]', '[]', ?, ?, ?, NULL, '[]', 0, 5, NULL, NULL, NULL, 2, 0, 1, 0, 1, 0, 0, 'normal', NULL, NULL, NULL, NULL, NULL, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, 'medium', ?, 1, 80, 'pending', '[]', '[]', ?, ?, ?, NULL, '[]', 0, 5, NULL, NULL, NULL, 2, 0, 1, 0, 1, 0, 0, 'normal', NULL, NULL, NULL, NULL, NULL, ?, ?, ?, ?)
                 """,
                 (
                     task_id,
                     gid,
                     f"Edit {req.start_sec}s-{req.end_sec}s (rev v{version_number})",
                     req.instruction,
-                    "muse" if engine in ("muse_cinema", "ffmpeg_master") else None,
+                    task_kind,
+                    pref_provider,
                     json.dumps(req_caps),
                     f"Frames {frame_window['start_frame']}..{frame_window['end_frame']} only; keep original audio={req.keep_original_audio}; base preserved.",
                     json.dumps(cinema_meta),
@@ -673,10 +1272,11 @@ class CinemaService:
                 """
                 INSERT INTO cinema_shots(
                     id, project_id, revision_id, task_id, seq_index, title, prompt,
-                    start_sec, end_sec, duration_sec, engine, quality_tier, phase,
+                    start_sec, end_sec, duration_sec, engine, quality_tier, render_stage,
+                    operation_type, requested_seconds, phase, waiting_reason,
                     depends_on_shot_ids_json, max_generative_takes, max_code_fixes,
                     reference_asset_ids_json, edit_window_json, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, '[]', ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, 'final', ?, ?, ?, ?, '[]', ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     shot_id,
@@ -690,8 +1290,11 @@ class CinemaService:
                     req.end_sec - req.start_sec,
                     engine,
                     tier,
+                    "generative_edit" if is_generative_edit else "generate",
+                    req_sec if is_generative_edit else 0.0,
                     initial_phase,
-                    0 if req.subtitle_only else CINEMA_MAX_GENERATIVE_TAKES,
+                    edit_waiting_reason,
+                    0 if not is_generative_edit else proj_max_gen,
                     max_code_fixes,
                     json.dumps([base_asset_id] if base_asset_id else []),
                     json.dumps(edit_spec),
@@ -705,8 +1308,9 @@ class CinemaService:
                 recipient_id=None,
                 kind="system",
                 content=(
-                    f"@coordinator Non-destructive edit revision v{version_number} ({rev_id}) created on {pid} "
-                    f"for frames {frame_window['start_frame']}..{frame_window['end_frame']} (engine={engine})."
+                    f"@coordinator Non-destructive edit revision v{version_number} ({rev_id}) on {pid} "
+                    f"for frames {frame_window['start_frame']}..{frame_window['end_frame']} "
+                    f"(engine={engine}, layer={edit_layer}, waiting={edit_waiting_reason or 'none'})."
                 ),
             )
             row = conn.execute("SELECT * FROM cinema_projects WHERE id=?", (pid,)).fetchone()
@@ -720,7 +1324,7 @@ class CinemaService:
         url_resolver: Any = None,
         url_opener: Any = None,
     ) -> dict[str, Any]:
-        """Support 3 import routes: upload_ticket, source_url (anti-SSRF), or media_push (SSH-RPC)."""
+        """Support 3 import routes: upload_ticket, source_url (anti-SSRF + IP pinning), or media_push (SSH-RPC)."""
         effective_owner = (req.owner_id if (is_admin and req.owner_id) else caller_owner_id) or "admin"
         project_id = req.project_id or f"imports-{effective_owner}"
         safe_name = sanitize_filename(req.filename)
@@ -782,7 +1386,6 @@ class CinemaService:
                 arow = conn.execute("SELECT * FROM media_assets WHERE id=?", (asset_id,)).fetchone()
             return {"mode": "source_url", "asset": self._row_to_asset(arow).model_dump()}
 
-        # upload_ticket or media_push
         self.media_store.init_file(dest_path, expected_size_bytes=req.expected_size_bytes)
         ticket_token: str | None = None
         expires_at: str | None = None
@@ -851,7 +1454,6 @@ class CinemaService:
             if prow:
                 self._assert_owner(owner_id, caller_owner_id, is_admin)
 
-            # Resumable lookup by explicit asset_id or (project_id, take_attempt_id, filename)
             existing: sqlite3.Row | None = None
             if req.asset_id:
                 existing = conn.execute("SELECT * FROM media_assets WHERE id=?", (req.asset_id,)).fetchone()
@@ -866,16 +1468,15 @@ class CinemaService:
                 disk_path = Path(existing["storage_path"])
                 received = disk_path.stat().st_size if disk_path.exists() else 0
                 if existing["status"] != "complete":
-                    self.media_store.init_file(disk_path, expected_size_bytes=req.expected_size_bytes or existing["expected_size_bytes"])
+                    self.media_store.init_file(
+                        disk_path, expected_size_bytes=req.expected_size_bytes or existing["expected_size_bytes"]
+                    )
                     conn.execute(
                         "UPDATE media_assets SET received_bytes=?, updated_at=? WHERE id=?",
                         (received, now, existing["id"]),
                     )
                     existing = conn.execute("SELECT * FROM media_assets WHERE id=?", (existing["id"],)).fetchone()
-                return {
-                    "resumed": True,
-                    "asset": self._row_to_asset(existing).model_dump(),
-                }
+                return {"resumed": True, "asset": self._row_to_asset(existing).model_dump()}
 
             aid = short_id("asset")
             dest_path = self.media_store.asset_path(req.project_id, aid, safe_name)
@@ -963,7 +1564,7 @@ class CinemaService:
                 expected_sha256=expected_sha,
                 expected_size_bytes=row["expected_size_bytes"],
             )
-            existing_meta = json.loads(row["metadata_json"] or "{}")
+            existing_meta = _jload(row["metadata_json"], {})
             merged_meta = {**existing_meta, **(req.metadata or {})}
             conn.execute(
                 """
@@ -974,6 +1575,11 @@ class CinemaService:
                 """,
                 (digest, size, size, json.dumps(merged_meta), now, row["id"]),
             )
+            if row["take_attempt_id"]:
+                conn.execute(
+                    "UPDATE cinema_take_attempts SET asset_id=?, asset_sha256=?, updated_at=? WHERE id=?",
+                    (row["id"], digest, now, row["take_attempt_id"]),
+                )
             updated = conn.execute("SELECT * FROM media_assets WHERE id=?", (row["id"],)).fetchone()
             return self._row_to_asset(updated)
 
@@ -1079,7 +1685,7 @@ class CinemaService:
                 raise ValueError(f"Media asset '{asset_id}' is not complete.")
             return Path(arow["storage_path"]), self._row_to_asset(arow)
 
-    # ---------- Storyboard Planning & Shot Actions ----------
+    # ---------- Storyboard & Timeline Planning (v5 Pages 3, 4, 12, 14) ----------
 
     def plan_storyboard(
         self,
@@ -1097,10 +1703,19 @@ class CinemaService:
             if prow["status"] == "cancelled":
                 raise ValueError(f"Cinema project '{project_id}' is cancelled.")
 
+            pkeys = prow.keys()
             gid = prow["goal_id"]
             rev_id = prow["current_revision_id"] or short_id("rev")
             default_tier = prow["quality_tier"]
-            max_gen = int(prow["max_generative_takes"] or CINEMA_MAX_GENERATIVE_TAKES)
+            gen_budget = (
+                prow["generation_budget"]
+                if "generation_budget" in pkeys and prow["generation_budget"]
+                else "economy"
+            )
+            max_gen = int(
+                CINEMA_GENERATION_BUDGET_POLICIES.get(gen_budget, CINEMA_GENERATION_BUDGET_POLICIES["economy"])["max_attempts"]
+            )
+            proj_owner = prow["owner_id"]
 
             if req.soul_manifest:
                 conn.execute(
@@ -1120,19 +1735,44 @@ class CinemaService:
             task_items: list[TaskCreateItem] = []
             shot_blueprints: list[dict[str, Any]] = []
             key_to_shot_id: dict[str, str] = {}
+            summary_shots: list[dict[str, Any]] = []
 
             for idx, sh in enumerate(req.shots, start=1):
                 shot_id = short_id("shot")
                 skey = sh.key or f"shot_{idx}"
                 key_to_shot_id[skey] = shot_id
+
+                # Validate project isolation on reused or reference assets (v5 Page 3)
+                for aid in list(sh.reference_asset_ids) + ([sh.reused_asset_id] if sh.reused_asset_id else []):
+                    arow = conn.execute("SELECT * FROM media_assets WHERE id=?", (aid,)).fetchone()
+                    if not arow:
+                        raise ValueError(f"Referenced asset '{aid}' not found.")
+                    self._assert_project_asset_isolation(arow, project_id, proj_owner, is_admin=False)
+                    if arow["status"] != "complete":
+                        raise ValueError(f"Referenced asset '{aid}' is not complete.")
+
                 engine = sh.engine or prow["engine_override"] or select_cinema_engine(
                     needs_realism=sh.needs_realism,
                     needs_exact_text_or_ui=sh.needs_exact_text_or_ui,
-                    existing_clip_only=sh.existing_clip_only,
+                    existing_clip_only=sh.existing_clip_only or bool(sh.reused_asset_id),
                 )
+                if sh.reused_asset_id and engine == "muse_cinema":
+                    # Existing suitable archive clip -> 0 generative calls! (v5 Page 3 & 12)
+                    engine = "ffmpeg_master"
+
                 tier = sh.quality_tier or default_tier
                 policy = CINEMA_TIER_POLICIES.get(tier, CINEMA_TIER_POLICIES["pro"])
                 max_code_fixes = int(policy["max_code_fixes"])
+                dur_sec = max(0.5, sh.end_sec - sh.start_sec)
+                req_sec = float(sh.requested_seconds) if sh.requested_seconds is not None else dur_sec
+                if engine in ("muse_cinema", "hybrid") and not sh.reused_asset_id:
+                    if req_sec > CINEMA_MAX_SINGLE_CLIP_SECONDS:
+                        raise ValueError(
+                            f"Single generative clip '{sh.title}' requests {req_sec}s, exceeding Meta/Muse max of {CINEMA_MAX_SINGLE_CLIP_SECONDS}s (split into <=30s clips)."
+                        )
+
+                manual_prompt: str | None = None
+                waiting_reason: str | None = None
 
                 if engine == "motion_code":
                     task_kind = "video_code"
@@ -1141,7 +1781,12 @@ class CinemaService:
                     pref_provider = "muse" if tier == "standard" else "antigravity"
                 elif engine == "hybrid":
                     task_kind = "video_shot"
-                    phase = "concept_select" if policy["multi_concept"] and not sh.concept_options else "authoring"
+                    manual_prompt = build_strict_chat_clip_prompt(sh.prompt, req_sec)
+                    if gen_budget == "zero" and not sh.reused_asset_id:
+                        phase = "waiting_for_budget"
+                        waiting_reason = "waiting_for_budget:zero"
+                    else:
+                        phase = "concept_select" if policy["multi_concept"] and not sh.concept_options else "authoring"
                     req_caps = []
                     pref_provider = "muse" if tier == "standard" else "antigravity"
                 elif engine == "ffmpeg_master":
@@ -1152,7 +1797,12 @@ class CinemaService:
                 else:
                     # muse_cinema
                     task_kind = "video_shot"
-                    phase = "rendering"
+                    manual_prompt = build_strict_chat_clip_prompt(sh.prompt, req_sec)
+                    if gen_budget == "zero":
+                        phase = "waiting_for_budget"
+                        waiting_reason = "waiting_for_budget:zero"
+                    else:
+                        phase = "rendering"
                     req_caps = ["video_gen"]
                     pref_provider = "muse"
 
@@ -1163,17 +1813,26 @@ class CinemaService:
                     "seq_index": sh.seq_index,
                     "engine": engine,
                     "quality_tier": tier,
+                    "render_stage": sh.render_stage,
+                    "operation_type": sh.operation_type,
+                    "requested_seconds": req_sec if engine in ("muse_cinema", "hybrid") and not sh.reused_asset_id else 0.0,
+                    "input_video_seconds": sh.input_video_seconds,
+                    "reused_asset_id": sh.reused_asset_id,
+                    "manual_prompt": manual_prompt,
+                    "required_render_features": list(sh.required_render_features),
+                    "editable_layer_key": sh.editable_layer_key,
                     "phase": phase,
-                    "review_stage": "code_layer" if engine == "motion_code" else "final",
+                    "waiting_reason": waiting_reason,
+                    "review_stage": "code_layer" if engine in ("motion_code", "hybrid") else "final",
                     "start_sec": sh.start_sec,
                     "end_sec": sh.end_sec,
-                    "duration_sec": max(0.5, sh.end_sec - sh.start_sec),
+                    "duration_sec": dur_sec,
                     "reference_asset_ids": list(sh.reference_asset_ids),
                     "requires_audio": sh.requires_audio,
                     "requires_lip_sync": sh.requires_lip_sync,
                     "concept_options": list(sh.concept_options),
                     "selected_concept_id": None,
-                    "max_generative_takes": max_gen,
+                    "max_generative_takes": max_gen if engine in ("muse_cinema", "hybrid") else 0,
                     "max_code_fixes": max_code_fixes,
                     "gen_take_count": 0,
                     "code_fix_count": 0,
@@ -1205,7 +1864,19 @@ class CinemaService:
                         "engine": engine,
                         "tier": tier,
                         "phase": phase,
+                        "waiting_reason": waiting_reason,
+                        "requested_seconds": cinema_meta["requested_seconds"],
+                        "manual_prompt": manual_prompt,
                         "max_code_fixes": max_code_fixes,
+                    }
+                )
+                summary_shots.append(
+                    {
+                        "shot_id": shot_id,
+                        "engine": engine,
+                        "requested_seconds": cinema_meta["requested_seconds"],
+                        "duration_sec": dur_sec,
+                        "reused_asset_id": sh.reused_asset_id,
                     }
                 )
 
@@ -1220,6 +1891,9 @@ class CinemaService:
                     "seq_index": len(req.shots) + 1,
                     "engine": "ffmpeg_master",
                     "quality_tier": asm_tier,
+                    "render_stage": "final",
+                    "operation_type": "generate",
+                    "requested_seconds": 0.0,
                     "phase": "waiting_for_renderer",
                     "is_final_cut": True,
                     "max_generative_takes": 0,
@@ -1234,7 +1908,7 @@ class CinemaService:
                     TaskCreateItem(
                         key="assembly_final",
                         title=f"Final Assembly — {prow['title']}",
-                        description="Assemble all approved shots with loudness normalization (-14 LUFS), transitions, and subtitles on an allowed cloud media node (NEVER VPS).",
+                        description="Assemble all approved shots/timeline cuts with loudness normalization (-14 LUFS), transitions, and editable overlays on an allowed cloud media node (NEVER VPS).",
                         difficulty="medium",
                         kind="video_assembly",
                         wave=max_wave,
@@ -1254,12 +1928,14 @@ class CinemaService:
                         "engine": "ffmpeg_master",
                         "tier": asm_tier,
                         "phase": "waiting_for_renderer",
+                        "waiting_reason": None,
+                        "requested_seconds": 0.0,
+                        "manual_prompt": None,
                         "max_code_fixes": int(CINEMA_TIER_POLICIES[asm_tier]["max_code_fixes"]),
                         "is_assembly": True,
                     }
                 )
 
-        # Create tasks via SwarmDB (validates cycles & wave ordering atomically)
         created_tasks = self.db.create_tasks_bulk(gid, req.created_by, task_items)
 
         with self.db.transaction() as conn:
@@ -1270,10 +1946,11 @@ class CinemaService:
                         """
                         INSERT INTO cinema_shots(
                             id, project_id, revision_id, task_id, seq_index, title, prompt,
-                            start_sec, end_sec, duration_sec, engine, quality_tier, phase,
+                            start_sec, end_sec, duration_sec, engine, quality_tier, render_stage,
+                            operation_type, requested_seconds, phase, waiting_reason,
                             depends_on_shot_ids_json, max_generative_takes, max_code_fixes,
                             created_at, updated_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, 0.0, ?, ?, 'ffmpeg_master', ?, ?, ?, 0, ?, ?, ?)
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, 0.0, ?, ?, 'ffmpeg_master', ?, 'final', 'generate', 0.0, ?, NULL, ?, 0, ?, ?, ?)
                         """,
                         (
                             bp["shot_id"],
@@ -1299,10 +1976,12 @@ class CinemaService:
                         """
                         INSERT INTO cinema_shots(
                             id, project_id, revision_id, task_id, seq_index, title, prompt,
-                            start_sec, end_sec, duration_sec, engine, quality_tier, phase,
-                            depends_on_shot_ids_json, max_generative_takes, max_code_fixes,
+                            start_sec, end_sec, duration_sec, engine, quality_tier, render_stage,
+                            operation_type, requested_seconds, reused_asset_id, manual_prompt,
+                            phase, waiting_reason, depends_on_shot_ids_json,
+                            max_generative_takes, max_code_fixes,
                             reference_asset_ids_json, concept_options_json, created_at, updated_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
                             bp["shot_id"],
@@ -1317,9 +1996,15 @@ class CinemaService:
                             max(0.5, sh.end_sec - sh.start_sec),
                             bp["engine"],
                             bp["tier"],
+                            sh.render_stage,
+                            sh.operation_type,
+                            bp["requested_seconds"],
+                            sh.reused_asset_id,
+                            bp["manual_prompt"],
                             bp["phase"],
+                            bp["waiting_reason"],
                             json.dumps(dep_shot_ids),
-                            max_gen,
+                            max_gen if bp["engine"] in ("muse_cinema", "hybrid") else 0,
                             bp["max_code_fixes"],
                             json.dumps(sh.reference_asset_ids),
                             json.dumps(sh.concept_options),
@@ -1327,16 +2012,418 @@ class CinemaService:
                             now,
                         ),
                     )
+
+            # Persist timeline segments (multiple timeline cuts -> ONE shared raw take/file — v5 Pages 3, 12, 14)
+            seg_dicts: list[dict[str, Any]] = []
+            for seg in req.timeline_segments:
+                seg_id = short_id("seg")
+                src_shot_id = key_to_shot_id.get(seg.source_shot_key, seg.source_shot_key) if seg.source_shot_key else None
+                src_asset_id = seg.source_asset_id
+                if src_asset_id:
+                    arow = conn.execute("SELECT * FROM media_assets WHERE id=?", (src_asset_id,)).fetchone()
+                    if not arow:
+                        raise ValueError(f"Timeline segment asset '{src_asset_id}' not found.")
+                    self._assert_project_asset_isolation(arow, project_id, proj_owner, is_admin=False)
+                conn.execute(
+                    """
+                    INSERT INTO cinema_timeline_segments(
+                        id, project_id, revision_id, seq_index, title, segment_type,
+                        timeline_start_sec, timeline_end_sec, source_shot_id, source_take_id,
+                        source_asset_id, source_in_sec, source_out_sec, crop_transform_json,
+                        editable_layer_key, reused_from_archive, audio_source, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        seg_id,
+                        project_id,
+                        rev_id,
+                        seg.seq_index,
+                        seg.title,
+                        seg.segment_type,
+                        seg.timeline_start_sec,
+                        seg.timeline_end_sec,
+                        src_shot_id,
+                        seg.source_take_id,
+                        src_asset_id,
+                        seg.source_in_sec,
+                        seg.source_out_sec if seg.source_out_sec > 0 else (seg.timeline_end_sec - seg.timeline_start_sec),
+                        json.dumps(seg.crop_transform) if seg.crop_transform else None,
+                        seg.editable_layer_key,
+                        1 if seg.reused_from_archive else 0,
+                        seg.audio_source,
+                        now,
+                        now,
+                    ),
+                )
+                seg_dicts.append(seg.model_dump())
+
+            # Persist reusable editable layers (v5 Page 13)
+            for lyr in req.editable_layers:
+                conn.execute(
+                    """
+                    INSERT INTO cinema_editable_layers(
+                        id, project_id, revision_id, layer_key, layer_type, content_json,
+                        code_asset_id, dependency_versions_json, font_versions_json, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        short_id("lyr"),
+                        project_id,
+                        rev_id,
+                        lyr.layer_key,
+                        lyr.layer_type,
+                        json.dumps(lyr.content, ensure_ascii=False),
+                        lyr.code_asset_id,
+                        json.dumps(lyr.dependency_versions),
+                        json.dumps(lyr.font_versions),
+                        now,
+                        now,
+                    ),
+                )
+
+            plan_summary = compute_plan_tradeoff_summary(
+                summary_shots, seg_dicts, req.tradeoff_alternatives
+            )
+            plan_summary["manual_prompts"] = [
+                {
+                    "shot_id": bp["shot_id"],
+                    "title": bp["sh"].title,
+                    "requested_seconds": bp["requested_seconds"],
+                    "prompt": bp["manual_prompt"],
+                }
+                for bp in shot_blueprints
+                if bp.get("manual_prompt")
+            ]
+
+            any_waiting_budget = any(bp.get("phase") == "waiting_for_budget" for bp in shot_blueprints)
+            proj_status = "waiting_for_budget" if (any_waiting_budget and all(bp.get("phase") in ("waiting_for_budget", "waiting_for_renderer") for bp in shot_blueprints if not bp.get("is_assembly"))) else "producing"
+            proj_wait = "waiting_for_budget:zero" if any_waiting_budget and gen_budget == "zero" else None
+
             conn.execute(
-                "UPDATE cinema_projects SET status='producing', waiting_reason=NULL, updated_at=? WHERE id=?",
-                (now, project_id),
+                "UPDATE cinema_projects SET status=?, waiting_reason=?, plan_summary_json=?, updated_at=? WHERE id=?",
+                (proj_status, proj_wait, json.dumps(plan_summary, ensure_ascii=False), now, project_id),
             )
             conn.execute(
-                "UPDATE cinema_revisions SET status='producing', updated_at=? WHERE id=?",
-                (now, rev_id),
+                "UPDATE cinema_revisions SET status=?, updated_at=? WHERE id=?",
+                (proj_status, now, rev_id),
             )
             updated_proj = conn.execute("SELECT * FROM cinema_projects WHERE id=?", (project_id,)).fetchone()
             return self._hydrate_project(conn, updated_proj)
+
+    # ---------- Atomic Reservations, Permits, Chat Dispatch, Reconciliation & Shot Actions ----------
+
+    def _reserve_controlled_attempt_conn(
+        self,
+        conn: sqlite3.Connection,
+        srow: sqlite3.Row,
+        trow: sqlite3.Row,
+        prow: sqlite3.Row,
+        agent_row: sqlite3.Row,
+        meta: dict[str, Any],
+        req: CinemaShotActionRequest,
+        now: str,
+    ) -> dict[str, Any]:
+        """Atomic pre-send reservation across project cap + account rolling-window cap + regen cap (v5 Page 4-6)."""
+        shot_id = srow["id"]
+        project_id = prow["id"]
+        revision_id = srow["revision_id"]
+        akey = agent_row.keys()
+        control_mode = (
+            agent_row["video_control_mode"]
+            if "video_control_mode" in akey and agent_row["video_control_mode"]
+            else "controlled"
+        )
+        if control_mode == "chat_only":
+            raise PermissionError(
+                f"Node '{req.agent_id}' is registered as video_control_mode='chat_only'. "
+                "Controlled take reservation is unavailable; use record_chat_dispatch with owner approval or keep strict mode."
+            )
+        if control_mode == "none":
+            raise PermissionError(f"Node '{req.agent_id}' has video_control_mode='none' and cannot generate video.")
+
+        acct = (
+            (agent_row["account_tag"] if "account_tag" in akey and agent_row["account_tag"] else None)
+            or (prow["account_tag"] if "account_tag" in prow.keys() and prow["account_tag"] else None)
+            or "default"
+        )
+        attempt_id = req.take_attempt_id or short_id("take")
+        req_sec = float(
+            req.requested_seconds
+            if req.requested_seconds is not None
+            else (meta.get("requested_seconds") or srow["duration_sec"] or 6.0)
+        )
+        if req_sec <= 0 or req_sec > CINEMA_MAX_SINGLE_CLIP_SECONDS:
+            raise ValueError(
+                f"requested_seconds={req_sec} must be between >0 and {CINEMA_MAX_SINGLE_CLIP_SECONDS}s."
+            )
+        op_type = req.operation_type or str(meta.get("operation_type") or "generate")
+
+        # 1. Idempotency: repeated request with SAME take_attempt_id returns the SAME record (v5 Page 6 Step 2)!
+        existing_att = conn.execute(
+            "SELECT * FROM cinema_take_attempts WHERE id=?", (attempt_id,)
+        ).fetchone()
+        if existing_att:
+            if existing_att["project_id"] != project_id:
+                raise PermissionError(f"take_attempt_id '{attempt_id}' belongs to a different project.")
+            # Resume in_flight if reconnecting after uncertain disconnect on THIS exact attempt
+            if existing_att["status"] == "uncertain" and not existing_att["reconciled"]:
+                conn.execute(
+                    "UPDATE cinema_take_attempts SET status='in_flight', node_id=?, updated_at=? WHERE id=?",
+                    (req.agent_id, now, attempt_id),
+                )
+                meta["take_attempt_status"] = "in_flight"
+                meta["waiting_reason"] = None
+                meta["phase"] = "rendering"
+                conn.execute(
+                    "UPDATE tasks SET status='in_progress', assigned_to=?, cinema_meta_json=?, updated_at=? WHERE id=?",
+                    (req.agent_id, json.dumps(meta), now, trow["id"]),
+                )
+                conn.execute(
+                    "UPDATE cinema_shots SET phase='rendering', waiting_reason=NULL, updated_at=? WHERE id=?",
+                    (now, shot_id),
+                )
+                existing_att = conn.execute("SELECT * FROM cinema_take_attempts WHERE id=?", (attempt_id,)).fetchone()
+            return {
+                "take_attempt_id": attempt_id,
+                "attempt": self._row_to_take_attempt(existing_att).model_dump(),
+                "idempotent_replay": True,
+                "permit_token": None,
+            }
+
+        # Check if shot already has an uncertain DIFFERENT attempt -> halt duplicate!
+        existing_shot_att = srow["take_attempt_id"] or meta.get("take_attempt_id")
+        if existing_shot_att and existing_shot_att != attempt_id and meta.get("take_attempt_status") == "uncertain":
+            raise ValueError(
+                f"Shot '{shot_id}' has an uncertain attempt '{existing_shot_att}'. Reconcile or resume before reserving another."
+            )
+
+        # 2. Enforce atomic project + account + regen + uncertain_halt checks (skip ONLY if replay_only)
+        if not req.replay_only:
+            bstatus = self.db.compute_cinema_budget_status(conn, project_id, account_tag=acct)
+            btier = bstatus["generation_budget"]
+            pcap = bstatus["project_cap"]
+            acap = bstatus["account_cap"]
+            if bstatus["uncertain_halt"]:
+                raise ValueError(
+                    f"uncertain_consumption_halt: unresolved uncertain attempt on project '{project_id}' or account '{acct}'."
+                )
+            if btier == "zero":
+                raise ValueError(
+                    f"waiting_for_budget: project '{project_id}' has generation_budget='zero' (0 attempts allowed)."
+                )
+            if op_type == "regenerate":
+                if btier in ("zero", "economy") or pcap["max_regenerations"] <= 0:
+                    raise ValueError(f"regeneration_forbidden_in_budget:{btier}")
+                if not bstatus["allow_regeneration"]:
+                    raise PermissionError("regeneration_requires_owner_approval")
+                if pcap["remaining_regenerations"] <= 0:
+                    raise ValueError(
+                        f"regeneration_cap_exhausted:{pcap['used_regenerations']}/{pcap['max_regenerations']}"
+                    )
+            if pcap["remaining_attempts"] <= 0:
+                raise ValueError(
+                    f"waiting_for_budget: project attempt cap reached ({pcap['used_attempts']}/{pcap['max_attempts']} in {btier})."
+                )
+            if pcap["remaining_requested_seconds"] < req_sec:
+                raise ValueError(
+                    f"waiting_for_budget: project requested-seconds cap exceeded ({pcap['used_requested_seconds']}+{req_sec} > {pcap['max_requested_seconds']}s)."
+                )
+            if acap["remaining_attempts"] is not None and acap["remaining_attempts"] <= 0:
+                raise ValueError(
+                    f"waiting_for_budget: account '{acct}' rolling-window attempt cap reached ({acap['used_attempts_in_window']}/{acap['max_attempts']})."
+                )
+            if acap["remaining_requested_seconds"] is not None and acap["remaining_requested_seconds"] < req_sec:
+                raise ValueError(
+                    f"waiting_for_budget: account '{acct}' rolling-window seconds cap exceeded."
+                )
+
+        # 3. Issue cryptographic one-time permit (stored ONLY as hash!) and insert ledger row
+        permit_token = f"prm_{secrets.token_urlsafe(24)}"
+        permit_hash = _hash_secret(permit_token)
+        # For legacy `register_take_attempt`, immediately mark in_flight if no explicit permit flow,
+        # while STILL returning permit_token so executors can call consume_permit if desired!
+        is_reserve_only = req.action == "reserve_take_attempt"
+        initial_status = "reserved" if is_reserve_only else "in_flight"
+        permit_consumed_int = 0 if is_reserve_only else 1
+        permit_consumed_at = None if is_reserve_only else now
+
+        conn.execute(
+            """
+            INSERT INTO cinema_take_attempts(
+                id, project_id, shot_id, revision_id, account_tag, node_id,
+                operation_type, control_path, requested_seconds, delivered_seconds,
+                input_video_seconds, permit_token_hash, permit_consumed, permit_consumed_at,
+                provider_job_id, chat_message_id, internal_execution_count, status,
+                provider_refunded, refund_note, reconciled, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, 'controlled', ?, NULL, ?, ?, ?, ?, ?, NULL, 1, ?, 0, NULL, 0, ?, ?)
+            """,
+            (
+                attempt_id,
+                project_id,
+                shot_id,
+                revision_id,
+                acct,
+                req.agent_id,
+                op_type,
+                req_sec,
+                req.input_video_seconds,
+                permit_hash,
+                permit_consumed_int,
+                permit_consumed_at,
+                req.provider_job_id,
+                initial_status,
+                now,
+                now,
+            ),
+        )
+
+        cur_takes = int(srow["gen_take_count"] or 0) + (0 if req.replay_only else 1)
+        meta["take_attempt_id"] = attempt_id
+        meta["take_attempt_status"] = initial_status
+        meta["gen_take_count"] = cur_takes
+        meta["renderer_node_id"] = req.agent_id
+        meta["waiting_reason"] = None
+        meta["phase"] = "rendering"
+        conn.execute(
+            "UPDATE tasks SET status='in_progress', assigned_to=?, cinema_meta_json=?, updated_at=? WHERE id=?",
+            (req.agent_id, json.dumps(meta), now, trow["id"]),
+        )
+        conn.execute(
+            """
+            UPDATE cinema_shots
+            SET take_attempt_id=?, gen_take_count=?, renderer_node_id=?,
+                phase='rendering', waiting_reason=NULL, updated_at=?
+            WHERE id=?
+            """,
+            (attempt_id, cur_takes, req.agent_id, now, shot_id),
+        )
+        # Bind any timeline segments referencing this shot to this take ID
+        conn.execute(
+            "UPDATE cinema_timeline_segments SET source_take_id=?, updated_at=? WHERE source_shot_id=?",
+            (attempt_id, now, shot_id),
+        )
+        att_row = conn.execute("SELECT * FROM cinema_take_attempts WHERE id=?", (attempt_id,)).fetchone()
+        return {
+            "take_attempt_id": attempt_id,
+            "attempt": self._row_to_take_attempt(att_row).model_dump(),
+            "idempotent_replay": False,
+            "permit_token": permit_token,
+        }
+
+    def consume_take_permit(self, attempt_id: str, req: CinemaPermitConsumeRequest) -> dict[str, Any]:
+        """Atomically verify & consume one-time execution permit right before invoking generator (v5 Page 6 & 14)."""
+        now = iso_now()
+        provided_hash = _hash_secret(req.permit_token)
+        with self.db.transaction() as conn:
+            row = conn.execute("SELECT * FROM cinema_take_attempts WHERE id=?", (attempt_id,)).fetchone()
+            if not row:
+                raise ValueError(f"Take attempt '{attempt_id}' not found.")
+            if row["node_id"] and row["node_id"] != req.agent_id:
+                raise PermissionError(
+                    f"Permit for attempt '{attempt_id}' is bound to node '{row['node_id']}', not '{req.agent_id}'."
+                )
+            if row["permit_consumed"]:
+                raise PermissionError(
+                    f"One-time permit for attempt '{attempt_id}' was already consumed (replay forbidden)."
+                )
+            if row["status"] != "reserved":
+                raise ValueError(f"Attempt '{attempt_id}' is in status '{row['status']}', cannot consume permit.")
+            if not row["permit_token_hash"] or not secrets.compare_digest(row["permit_token_hash"], provided_hash):
+                raise PermissionError("Invalid one-time permit token.")
+
+            conn.execute(
+                """
+                UPDATE cinema_take_attempts
+                SET permit_consumed=1, permit_consumed_at=?, status='dispatched',
+                    provider_job_id=COALESCE(?, provider_job_id), updated_at=?
+                WHERE id=? AND permit_consumed=0
+                """,
+                (now, req.provider_job_id, now, attempt_id),
+            )
+            if row["shot_id"]:
+                srow = conn.execute("SELECT task_id FROM cinema_shots WHERE id=?", (row["shot_id"],)).fetchone()
+                if srow:
+                    trow = conn.execute("SELECT cinema_meta_json FROM tasks WHERE id=?", (srow["task_id"],)).fetchone()
+                    if trow:
+                        meta = _jload(trow["cinema_meta_json"], {})
+                        meta["take_attempt_status"] = "dispatched"
+                        if req.provider_job_id:
+                            meta["provider_job_id"] = req.provider_job_id
+                        conn.execute(
+                            "UPDATE tasks SET cinema_meta_json=?, updated_at=? WHERE id=?",
+                            (json.dumps(meta), now, srow["task_id"]),
+                        )
+            updated = conn.execute("SELECT * FROM cinema_take_attempts WHERE id=?", (attempt_id,)).fetchone()
+            return {"consumed": True, "attempt": self._row_to_take_attempt(updated).model_dump()}
+
+    def reconcile_take_attempt(self, attempt_id: str, req: CinemaAttemptReconcileRequest) -> dict[str, Any]:
+        """Owner reconciliation of an uncertain/chat attempt (v5 Pages 5, 6, 11)."""
+        now = iso_now()
+        with self.db.transaction() as conn:
+            row = conn.execute("SELECT * FROM cinema_take_attempts WHERE id=?", (attempt_id,)).fetchone()
+            if not row:
+                raise ValueError(f"Take attempt '{attempt_id}' not found.")
+
+            if req.release_as_not_sent:
+                if row["permit_consumed"] or row["provider_job_id"] or row["control_path"] == "chat_only":
+                    raise ValueError(
+                        "Cannot release reservation: dispatch already occurred or control path is chat_only (budget stays consumed)."
+                    )
+                if not req.proof_not_sent:
+                    raise ValueError("Releasing a reservation requires explicit proof_not_sent=True.")
+                new_status = "released_not_sent"
+            else:
+                new_status = "delivered" if (req.asset_id or row["asset_id"]) else "failed_after_dispatch"
+
+            # Keep internal_execution_count strictly None for chat_only unless explicitly verified
+            new_internal_count = (
+                req.internal_execution_count
+                if req.internal_execution_count is not None
+                else row["internal_execution_count"]
+            )
+            conn.execute(
+                """
+                UPDATE cinema_take_attempts
+                SET status=?, provider_job_id=COALESCE(?, provider_job_id),
+                    asset_id=COALESCE(?, asset_id),
+                    delivered_seconds=COALESCE(?, delivered_seconds),
+                    internal_execution_count=?,
+                    provider_refunded=CASE WHEN ? THEN 1 ELSE provider_refunded END,
+                    refund_note=COALESCE(?, refund_note),
+                    reconciled=1, reconciled_by=?, reconciled_notes=?, updated_at=?
+                WHERE id=?
+                """,
+                (
+                    new_status,
+                    req.provider_job_id,
+                    req.asset_id,
+                    req.delivered_seconds,
+                    new_internal_count,
+                    1 if req.provider_refunded else 0,
+                    req.refund_note,
+                    req.reconciled_by,
+                    req.notes,
+                    now,
+                    attempt_id,
+                ),
+            )
+            if row["shot_id"]:
+                conn.execute(
+                    "UPDATE cinema_shots SET waiting_reason=NULL, updated_at=? WHERE id=? AND waiting_reason IN ('uncertain_take_reconcile', 'uncertain_chat_consumption')",
+                    (now, row["shot_id"]),
+                )
+            # Clear project waiting_for_reconciliation if no other unresolved uncertain attempts remain
+            still_unc = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM cinema_take_attempts WHERE project_id=? AND status='uncertain' AND reconciled=0",
+                (row["project_id"],),
+            ).fetchone()
+            if not still_unc or int(still_unc["cnt"]) == 0:
+                conn.execute(
+                    "UPDATE cinema_projects SET status='producing', waiting_reason=NULL, updated_at=? WHERE id=? AND status='waiting_for_reconciliation'",
+                    (now, row["project_id"]),
+                )
+            updated = conn.execute("SELECT * FROM cinema_take_attempts WHERE id=?", (attempt_id,)).fetchone()
+            return {"reconciled": True, "attempt": self._row_to_take_attempt(updated).model_dump()}
 
     def perform_shot_action(self, shot_id: str, req: CinemaShotActionRequest) -> dict[str, Any]:
         """Advance a shot through concept_select -> authoring -> waiting_for_renderer -> rendering -> reviewing."""
@@ -1358,12 +2445,14 @@ class CinemaService:
                     "shot": self._row_to_shot(conn, srow).model_dump(),
                 }
 
-            meta = json.loads(trow["cinema_meta_json"] or "{}")
+            meta = _jload(trow["cinema_meta_json"], {})
             tier = str(srow["quality_tier"] or meta.get("quality_tier") or "pro").lower()
             policy = CINEMA_TIER_POLICIES.get(tier, CINEMA_TIER_POLICIES["pro"])
             agent_row = conn.execute("SELECT * FROM nodes WHERE id=?", (req.agent_id,)).fetchone()
             if not agent_row:
                 raise ValueError(f"Agent '{req.agent_id}' is not registered.")
+
+            extra_result: dict[str, Any] = {}
 
             if req.action == "submit_concepts":
                 if not req.concept_options or len(req.concept_options) < 2:
@@ -1385,7 +2474,7 @@ class CinemaService:
                 )
 
             elif req.action == "select_concept":
-                concepts = json.loads(srow["concept_options_json"] or "[]")
+                concepts = _jload(srow["concept_options_json"], [])
                 concept_ids = {str(c.get("id")) for c in concepts if isinstance(c, dict) and c.get("id")}
                 if not req.selected_concept_id or (concept_ids and req.selected_concept_id not in concept_ids):
                     raise ValueError(f"Invalid selected_concept_id '{req.selected_concept_id}'.")
@@ -1401,7 +2490,6 @@ class CinemaService:
                 )
 
             elif req.action == "submit_code_bundle":
-                # Author submits executable render bundle -> handed off to allowed cloud renderer
                 if agent_row["provider"] not in policy["author_providers"]:
                     raise ValueError(
                         f"Tier '{tier}' forbids provider '{agent_row['provider']}' from authoring code (allowed: {policy['author_providers']})."
@@ -1414,13 +2502,20 @@ class CinemaService:
                         raise ValueError(f"Render bundle asset '{req.render_bundle_asset_id}' must be complete.")
 
                 new_code_ver = int(srow["code_version"] or 0) + 1
+                render_stage = req.render_stage or str(meta.get("render_stage") or "final")
                 meta["code_version"] = new_code_ver
                 meta["author_node_id"] = req.agent_id
                 meta["render_bundle_asset_id"] = req.render_bundle_asset_id
-                meta["code_spec"] = req.code_spec
+                meta["render_stage"] = render_stage
+                meta["code_spec"] = {
+                    **req.code_spec,
+                    "dependencies": list(req.dependencies),
+                    "font_versions": dict(req.font_versions),
+                    "asset_versions": dict(req.asset_versions),
+                    "reproducible_settings": dict(req.reproducible_settings),
+                }
                 meta["phase"] = "waiting_for_renderer"
                 meta["waiting_reason"] = "waiting_for_renderer"
-                # Release author and queue task for eligible cloud renderer!
                 conn.execute(
                     """
                     UPDATE tasks
@@ -1429,7 +2524,7 @@ class CinemaService:
                     WHERE id=?
                     """,
                     (
-                        req.code_summary or f"Code bundle v{new_code_ver} submitted by {req.agent_id}",
+                        req.code_summary or f"Code bundle v{new_code_ver} ({render_stage}) submitted by {req.agent_id}",
                         json.dumps(["ffmpeg_code"]),
                         json.dumps(meta),
                         now,
@@ -1439,11 +2534,11 @@ class CinemaService:
                 conn.execute(
                     """
                     UPDATE cinema_shots
-                    SET author_node_id=?, code_version=?, render_bundle_asset_id=?,
+                    SET author_node_id=?, code_version=?, render_bundle_asset_id=?, render_stage=?,
                         phase='waiting_for_renderer', waiting_reason='waiting_for_renderer', updated_at=?
                     WHERE id=?
                     """,
-                    (req.agent_id, new_code_ver, req.render_bundle_asset_id, now, shot_id),
+                    (req.agent_id, new_code_ver, req.render_bundle_asset_id, render_stage, now, shot_id),
                 )
                 if self.db._count_active_slots(conn, req.agent_id) == 0:
                     conn.execute(
@@ -1451,48 +2546,260 @@ class CinemaService:
                         (now, req.agent_id),
                     )
 
-            elif req.action == "register_take_attempt":
-                # PDF v3 Page 6 Rule 2: register take_attempt_id BEFORE invoking Muse generative API!
-                existing_attempt = srow["take_attempt_id"] or meta.get("take_attempt_id")
-                attempt_id = req.take_attempt_id or short_id("take")
-                cur_takes = int(srow["gen_take_count"] or 0)
-                max_takes = int(srow["max_generative_takes"] or CINEMA_MAX_GENERATIVE_TAKES)
+            elif req.action in ("reserve_take_attempt", "register_take_attempt"):
+                res_info = self._reserve_controlled_attempt_conn(
+                    conn, srow, trow, prow, agent_row, meta, req, now
+                )
+                extra_result.update(res_info)
 
-                if existing_attempt and existing_attempt == attempt_id:
-                    # Idempotent retry of same attempt after disconnect — DO NOT increment counter!
-                    meta["take_attempt_status"] = "in_flight"
-                    meta["waiting_reason"] = None
-                elif existing_attempt and meta.get("take_attempt_status") == "uncertain":
-                    raise ValueError(
-                        f"Shot '{shot_id}' has an uncertain in-flight attempt '{existing_attempt}'. "
-                        "Inspect/resume existing upload before registering a new generative take."
-                    )
-                else:
-                    if not req.replay_only:
-                        if cur_takes >= max_takes:
-                            raise ValueError(
-                                f"Generative take budget exhausted ({cur_takes}/{max_takes}) for shot '{shot_id}'."
-                            )
-                        cur_takes += 1
-                    meta["take_attempt_id"] = attempt_id
-                    meta["take_attempt_status"] = "in_flight"
-                    meta["gen_take_count"] = cur_takes
-                    meta["renderer_node_id"] = req.agent_id
-                    meta["waiting_reason"] = None
-                meta["phase"] = "rendering"
+            elif req.action == "consume_permit":
+                att_id = req.take_attempt_id or srow["take_attempt_id"] or meta.get("take_attempt_id")
+                if not att_id or not req.permit_token:
+                    raise ValueError("consume_permit requires take_attempt_id and permit_token.")
+                # Perform inline inside current transaction
+                arow_att = conn.execute("SELECT * FROM cinema_take_attempts WHERE id=?", (att_id,)).fetchone()
+                if not arow_att:
+                    raise ValueError(f"Take attempt '{att_id}' not found.")
+                if arow_att["permit_consumed"]:
+                    raise PermissionError(f"One-time permit for '{att_id}' was already consumed.")
+                if not arow_att["permit_token_hash"] or not secrets.compare_digest(
+                    arow_att["permit_token_hash"], _hash_secret(req.permit_token)
+                ):
+                    raise PermissionError("Invalid one-time permit token.")
                 conn.execute(
-                    "UPDATE tasks SET status='in_progress', assigned_to=?, cinema_meta_json=?, updated_at=? WHERE id=?",
-                    (req.agent_id, json.dumps(meta), now, trow["id"]),
+                    """
+                    UPDATE cinema_take_attempts
+                    SET permit_consumed=1, permit_consumed_at=?, status='dispatched',
+                        provider_job_id=COALESCE(?, provider_job_id), updated_at=?
+                    WHERE id=? AND permit_consumed=0
+                    """,
+                    (now, req.provider_job_id, now, att_id),
+                )
+                meta["take_attempt_status"] = "dispatched"
+                if req.provider_job_id:
+                    meta["provider_job_id"] = req.provider_job_id
+                conn.execute(
+                    "UPDATE tasks SET cinema_meta_json=?, updated_at=? WHERE id=?",
+                    (json.dumps(meta), now, trow["id"]),
+                )
+                att_after = conn.execute("SELECT * FROM cinema_take_attempts WHERE id=?", (att_id,)).fetchone()
+                extra_result["consumed"] = True
+                extra_result["attempt"] = self._row_to_take_attempt(att_after).model_dump()
+
+            elif req.action == "record_receipt":
+                att_id = req.take_attempt_id or srow["take_attempt_id"] or meta.get("take_attempt_id")
+                if not att_id or not req.provider_job_id:
+                    raise ValueError("record_receipt requires take_attempt_id and provider_job_id.")
+                conn.execute(
+                    "UPDATE cinema_take_attempts SET provider_job_id=?, updated_at=? WHERE id=?",
+                    (req.provider_job_id, now, att_id),
+                )
+                meta["provider_job_id"] = req.provider_job_id
+                conn.execute(
+                    "UPDATE tasks SET cinema_meta_json=?, updated_at=? WHERE id=?",
+                    (json.dumps(meta), now, trow["id"]),
+                )
+                att_after = conn.execute("SELECT * FROM cinema_take_attempts WHERE id=?", (att_id,)).fetchone()
+                if att_after:
+                    extra_result["attempt"] = self._row_to_take_attempt(att_after).model_dump()
+
+            elif req.action == "release_unsent_reservation":
+                att_id = req.take_attempt_id or srow["take_attempt_id"] or meta.get("take_attempt_id")
+                if not att_id:
+                    raise ValueError("release_unsent_reservation requires take_attempt_id.")
+                arow_att = conn.execute("SELECT * FROM cinema_take_attempts WHERE id=?", (att_id,)).fetchone()
+                if not arow_att:
+                    raise ValueError(f"Take attempt '{att_id}' not found.")
+                if arow_att["permit_consumed"] or arow_att["provider_job_id"] or arow_att["control_path"] == "chat_only":
+                    raise ValueError(
+                        "Reservation cannot be released after permit consumption or dispatch; budget remains consumed."
+                    )
+                if not req.proof_not_sent:
+                    raise ValueError("Releasing reservation requires proof_not_sent=True.")
+                conn.execute(
+                    "UPDATE cinema_take_attempts SET status='released_not_sent', reconciled=1, updated_at=? WHERE id=?",
+                    (now, att_id),
+                )
+                meta["take_attempt_id"] = None
+                meta["take_attempt_status"] = None
+                conn.execute(
+                    "UPDATE tasks SET status='pending', assigned_to=NULL, cinema_meta_json=?, updated_at=? WHERE id=?",
+                    (json.dumps(meta), now, trow["id"]),
+                )
+                conn.execute(
+                    "UPDATE cinema_shots SET take_attempt_id=NULL, gen_take_count=MAX(0, gen_take_count - 1), updated_at=? WHERE id=?",
+                    (now, shot_id),
+                )
+                extra_result["released"] = True
+
+            elif req.action == "record_chat_dispatch":
+                # v5 Page 5 & 15 Test #7: strict mode blocks chat dispatch; owner-approved mode sends 1 message,
+                # keeps internal_execution_count = None (UNKNOWN!), and halts account+project until reconciled!
+                pkeys = prow.keys()
+                gen_budget = prow["generation_budget"] if "generation_budget" in pkeys and prow["generation_budget"] else "economy"
+                allow_chat = bool(prow["allow_uncontrolled_chat"]) if "allow_uncontrolled_chat" in pkeys else False
+                akey = agent_row.keys()
+                acct = (
+                    (agent_row["account_tag"] if "account_tag" in akey and agent_row["account_tag"] else None)
+                    or (prow["account_tag"] if "account_tag" in pkeys and prow["account_tag"] else None)
+                    or "default"
+                )
+                req_sec = float(
+                    req.requested_seconds
+                    if req.requested_seconds is not None
+                    else (meta.get("requested_seconds") or srow["duration_sec"] or 6.0)
+                )
+                manual_prompt = req.chat_prompt_text or (
+                    srow["manual_prompt"] if "manual_prompt" in srow.keys() and srow["manual_prompt"] else None
+                ) or build_strict_chat_clip_prompt(srow["prompt"], req_sec)
+
+                if gen_budget == "zero":
+                    raise PermissionError(
+                        "chat_dispatch_blocked: generation_budget='zero' closes even optional owner-approved chat dispatch."
+                    )
+                if not allow_chat:
+                    # Strict mode default (v5 Page 5 Step 1)
+                    meta["waiting_reason"] = "chat_only_strict_mode"
+                    meta["phase"] = "waiting_for_owner_approval"
+                    conn.execute(
+                        "UPDATE tasks SET cinema_meta_json=?, updated_at=? WHERE id=?",
+                        (json.dumps(meta), now, trow["id"]),
+                    )
+                    conn.execute(
+                        "UPDATE cinema_shots SET phase='waiting_for_owner_approval', waiting_reason='chat_only_strict_mode', manual_prompt=?, updated_at=? WHERE id=?",
+                        (manual_prompt, now, shot_id),
+                    )
+                    raise PermissionError(
+                        "chat_only_strict_mode: uncontrolled chat dispatch is blocked by default. "
+                        "Use code preview + manual prompt or owner-enable allow_uncontrolled_chat."
+                    )
+
+                bstatus = self.db.compute_cinema_budget_status(conn, prow["id"], account_tag=acct)
+                if bstatus["uncertain_halt"]:
+                    raise ValueError(
+                        f"uncertain_consumption_halt: resolve previous uncertain chat/attempt on account '{acct}' or project '{prow['id']}' first."
+                    )
+                if bstatus["effective_remaining_attempts"] <= 0 or bstatus["effective_remaining_seconds"] < req_sec:
+                    raise ValueError("waiting_for_budget: insufficient project or account budget for chat dispatch.")
+
+                msg_id = short_id("cmsg")
+                att_id = req.take_attempt_id or short_id("take")
+                conn.execute(
+                    """
+                    INSERT INTO cinema_chat_messages(
+                        id, project_id, shot_id, take_attempt_id, account_tag, node_id,
+                        prompt_text, returned_asset_id, internal_execution_count, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?)
+                    """,
+                    (msg_id, prow["id"], shot_id, att_id, acct, req.agent_id, manual_prompt, now),
+                )
+                conn.execute(
+                    """
+                    INSERT INTO cinema_take_attempts(
+                        id, project_id, shot_id, revision_id, account_tag, node_id,
+                        operation_type, control_path, requested_seconds, delivered_seconds,
+                        input_video_seconds, permit_token_hash, permit_consumed, permit_consumed_at,
+                        provider_job_id, chat_message_id, internal_execution_count, status,
+                        provider_refunded, refund_note, reconciled, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 'chat_only', ?, NULL, ?, NULL, 1, ?, NULL, ?, NULL, 'uncertain', 0, NULL, 0, ?, ?)
+                    """,
+                    (
+                        att_id,
+                        prow["id"],
+                        shot_id,
+                        srow["revision_id"],
+                        acct,
+                        req.agent_id,
+                        req.operation_type or "generate",
+                        req_sec,
+                        req.input_video_seconds,
+                        now,
+                        msg_id,
+                        now,
+                        now,
+                    ),
+                )
+                meta["take_attempt_id"] = att_id
+                meta["take_attempt_status"] = "uncertain"
+                meta["phase"] = "waiting_for_reconciliation"
+                meta["waiting_reason"] = "uncertain_chat_consumption"
+                conn.execute(
+                    "UPDATE tasks SET cinema_meta_json=?, updated_at=? WHERE id=?",
+                    (json.dumps(meta), now, trow["id"]),
                 )
                 conn.execute(
                     """
                     UPDATE cinema_shots
-                    SET take_attempt_id=?, gen_take_count=?, renderer_node_id=?,
-                        phase='rendering', waiting_reason=NULL, updated_at=?
+                    SET take_attempt_id=?, gen_take_count=gen_take_count + 1, renderer_node_id=?,
+                        phase='waiting_for_reconciliation', waiting_reason='uncertain_chat_consumption',
+                        manual_prompt=?, updated_at=?
                     WHERE id=?
                     """,
-                    (attempt_id, cur_takes, req.agent_id, now, shot_id),
+                    (att_id, req.agent_id, manual_prompt, now, shot_id),
                 )
+                conn.execute(
+                    "UPDATE cinema_projects SET status='waiting_for_reconciliation', waiting_reason='uncertain_chat_consumption', updated_at=? WHERE id=?",
+                    (now, prow["id"]),
+                )
+                att_row = conn.execute("SELECT * FROM cinema_take_attempts WHERE id=?", (att_id,)).fetchone()
+                extra_result["chat_message_id"] = msg_id
+                extra_result["prompt_text"] = manual_prompt
+                extra_result["attempt"] = self._row_to_take_attempt(att_row).model_dump()
+                extra_result["uncertain_halt"] = True
+
+            elif req.action == "reconcile_attempt":
+                att_id = req.take_attempt_id or srow["take_attempt_id"] or meta.get("take_attempt_id")
+                if not att_id:
+                    raise ValueError("reconcile_attempt requires take_attempt_id.")
+                arow_att = conn.execute("SELECT * FROM cinema_take_attempts WHERE id=?", (att_id,)).fetchone()
+                if not arow_att:
+                    raise ValueError(f"Take attempt '{att_id}' not found.")
+                new_status = "delivered" if (req.asset_id or arow_att["asset_id"]) else "failed_after_dispatch"
+                conn.execute(
+                    """
+                    UPDATE cinema_take_attempts
+                    SET status=?, provider_job_id=COALESCE(?, provider_job_id),
+                        asset_id=COALESCE(?, asset_id), delivered_seconds=COALESCE(?, delivered_seconds),
+                        provider_refunded=CASE WHEN ? THEN 1 ELSE provider_refunded END,
+                        refund_note=COALESCE(?, refund_note),
+                        reconciled=1, reconciled_by=?, reconciled_notes=?, updated_at=?
+                    WHERE id=?
+                    """,
+                    (
+                        new_status,
+                        req.provider_job_id,
+                        req.asset_id,
+                        req.delivered_seconds,
+                        1 if req.provider_refunded else 0,
+                        req.refund_note,
+                        req.agent_id,
+                        req.reconcile_notes,
+                        now,
+                        att_id,
+                    ),
+                )
+                meta["take_attempt_status"] = new_status
+                meta["waiting_reason"] = None
+                conn.execute(
+                    "UPDATE tasks SET cinema_meta_json=?, updated_at=? WHERE id=?",
+                    (json.dumps(meta), now, trow["id"]),
+                )
+                conn.execute(
+                    "UPDATE cinema_shots SET waiting_reason=NULL, updated_at=? WHERE id=?",
+                    (now, shot_id),
+                )
+                still_unc = conn.execute(
+                    "SELECT COUNT(*) AS cnt FROM cinema_take_attempts WHERE project_id=? AND status='uncertain' AND reconciled=0",
+                    (prow["id"],),
+                ).fetchone()
+                if not still_unc or int(still_unc["cnt"]) == 0:
+                    conn.execute(
+                        "UPDATE cinema_projects SET status='producing', waiting_reason=NULL, updated_at=? WHERE id=? AND status='waiting_for_reconciliation'",
+                        (now, prow["id"]),
+                    )
+                att_after = conn.execute("SELECT * FROM cinema_take_attempts WHERE id=?", (att_id,)).fetchone()
+                extra_result["reconciled"] = True
+                extra_result["attempt"] = self._row_to_take_attempt(att_after).model_dump()
 
             elif req.action in ("deliver_asset", "submit_assembly"):
                 if not req.asset_id:
@@ -1507,7 +2814,6 @@ class CinemaService:
                 if not req.technical_ok:
                     raise ValueError("Cannot submit shot for review when local technical preflight failed.")
 
-                # Enforce cloud-only media execution across ALL Cinema deliveries (no personal/local rendering)
                 if agent_row["execution_env"] != "cloud":
                     raise ValueError(
                         f"Cloud rendering required; node '{req.agent_id}' has execution_env='{agent_row['execution_env']}'."
@@ -1526,8 +2832,10 @@ class CinemaService:
                 if trow["kind"] == "video_shot" and srow["engine"] in ("muse_cinema", "hybrid") and gen_takes == 0 and not req.replay_only:
                     gen_takes = 1
 
+                render_stage = req.render_stage or str(meta.get("render_stage") or "final")
                 meta["asset_id"] = req.asset_id
                 meta["asset_version"] = new_asset_ver
+                meta["render_stage"] = render_stage
                 meta["preview_asset_id"] = req.preview_asset_id or meta.get("preview_asset_id")
                 meta["contact_sheet_asset_id"] = req.contact_sheet_asset_id or meta.get("contact_sheet_asset_id")
                 meta["renderer_node_id"] = req.agent_id
@@ -1540,9 +2848,51 @@ class CinemaService:
                 if req.action == "submit_assembly":
                     meta["is_final_cut"] = True
 
-                # Store asset metadata reported by the media node (never computed by VPS)
+                # Update matching take attempt ledger row if present (keep internal_execution_count untouched for chat_only!)
+                att_id = req.take_attempt_id or srow["take_attempt_id"] or meta.get("take_attempt_id")
+                delivered_sec = req.delivered_seconds
+                if delivered_sec is None and req.metadata and req.metadata.get("duration_sec") is not None:
+                    try:
+                        delivered_sec = float(req.metadata["duration_sec"])
+                    except (ValueError, TypeError):
+                        delivered_sec = None
+                if att_id:
+                    att_row = conn.execute("SELECT control_path, status FROM cinema_take_attempts WHERE id=?", (att_id,)).fetchone()
+                    if att_row:
+                        next_att_status = "uncertain" if att_row["control_path"] == "chat_only" else "delivered"
+                        conn.execute(
+                            """
+                            UPDATE cinema_take_attempts
+                            SET status=?, asset_id=?, asset_sha256=?,
+                                delivered_seconds=COALESCE(?, delivered_seconds),
+                                provider_job_id=COALESCE(?, provider_job_id),
+                                updated_at=?
+                            WHERE id=?
+                            """,
+                            (
+                                next_att_status,
+                                req.asset_id,
+                                arow["sha256"],
+                                delivered_sec,
+                                req.provider_job_id,
+                                now,
+                                att_id,
+                            ),
+                        )
+                        if att_row["control_path"] == "chat_only":
+                            conn.execute(
+                                "UPDATE cinema_chat_messages SET returned_asset_id=? WHERE take_attempt_id=?",
+                                (req.asset_id, att_id),
+                            )
+
+                # Link ALL timeline segments referencing this shot to the delivered raw asset (v5 Page 12 & 14)!
+                conn.execute(
+                    "UPDATE cinema_timeline_segments SET source_asset_id=?, source_take_id=COALESCE(?, source_take_id), updated_at=? WHERE source_shot_id=?",
+                    (req.asset_id, att_id, now, shot_id),
+                )
+
                 if req.metadata:
-                    existing_ameta = json.loads(arow["metadata_json"] or "{}")
+                    existing_ameta = _jload(arow["metadata_json"], {})
                     conn.execute(
                         "UPDATE media_assets SET metadata_json=?, shot_id=?, updated_at=? WHERE id=?",
                         (json.dumps({**existing_ameta, **req.metadata}), shot_id, now, req.asset_id),
@@ -1562,7 +2912,7 @@ class CinemaService:
                     WHERE id=?
                     """,
                     (
-                        req.code_summary or f"Delivered {req.asset_id} (v{new_asset_ver}) by {req.agent_id}",
+                        req.code_summary or f"Delivered {req.asset_id} (v{new_asset_ver}, {render_stage}) by {req.agent_id}",
                         json.dumps(meta),
                         now,
                         trow["id"],
@@ -1571,7 +2921,7 @@ class CinemaService:
                 conn.execute(
                     """
                     UPDATE cinema_shots
-                    SET asset_id=?, asset_version=?, preview_asset_id=?, contact_sheet_asset_id=?,
+                    SET asset_id=?, asset_version=?, render_stage=?, preview_asset_id=?, contact_sheet_asset_id=?,
                         renderer_node_id=?, author_node_id=COALESCE(author_node_id, ?),
                         gen_take_count=?, phase='reviewing', waiting_reason=NULL, updated_at=?
                     WHERE id=?
@@ -1579,6 +2929,7 @@ class CinemaService:
                     (
                         req.asset_id,
                         new_asset_ver,
+                        render_stage,
                         meta.get("preview_asset_id"),
                         meta.get("contact_sheet_asset_id"),
                         req.agent_id,
@@ -1600,7 +2951,7 @@ class CinemaService:
                     kind="system",
                     content=(
                         f"@verifier Cinema shot {shot_id} ({srow['title']}) delivered asset {req.asset_id} "
-                        f"(v{new_asset_ver}, tier={tier}, engine={srow['engine']}). Ready for review."
+                        f"(v{new_asset_ver}, stage={render_stage}, tier={tier}, engine={srow['engine']}). Ready for review."
                     ),
                 )
 
@@ -1610,6 +2961,7 @@ class CinemaService:
                 "accepted": True,
                 "shot": self._row_to_shot(conn, updated_shot).model_dump(),
                 "task": self.db._row_to_task(updated_task, conn).model_dump(),
+                **extra_result,
             }
 
     # ---------- Status, Result, List, Cancel ----------
@@ -1635,6 +2987,7 @@ class CinemaService:
         caller_owner_id: str = "admin",
         is_admin: bool = True,
     ) -> dict[str, Any]:
+        """Return full v5 video_status (Page 6 & 8): control path, 4 independent metering numbers, remaining budget & progress."""
         with self.db.read() as conn:
             row = conn.execute("SELECT * FROM cinema_projects WHERE id=?", (project_id,)).fetchone()
             if not row:
@@ -1646,8 +2999,24 @@ class CinemaService:
             waiting_reasons = [s.waiting_reason for s in proj.shots if s.waiting_reason]
             if proj.waiting_reason and proj.waiting_reason not in waiting_reasons:
                 waiting_reasons.insert(0, proj.waiting_reason)
+            metering = proj.metering or {}
+            bstatus = proj.budget_status or {}
             return {
                 "project": proj.model_dump(),
+                "control_path": metering.get("control_path", proj.control_path),
+                "sent_messages": metering.get("sent_messages"),
+                "actual_attempts": metering.get("actual_attempts"),
+                "video_seconds": metering.get("video_seconds"),
+                "reported_usage": metering.get("reported_usage"),
+                "remaining_budget": {
+                    "generation_budget": bstatus.get("generation_budget", proj.generation_budget),
+                    "effective_remaining_attempts": bstatus.get("effective_remaining_attempts"),
+                    "effective_remaining_seconds": bstatus.get("effective_remaining_seconds"),
+                    "project_cap": bstatus.get("project_cap"),
+                    "account_cap": bstatus.get("account_cap"),
+                    "uncertain_halt": bstatus.get("uncertain_halt", False),
+                },
+                "latest_usage_indicator": (metering.get("reported_usage") or {}).get("latest_observation"),
                 "progress": {
                     "done_shots": done_shots,
                     "total_shots": total_shots,
@@ -1739,7 +3108,24 @@ class CinemaService:
                 "UPDATE goals SET status='paused', updated_at=? WHERE id=?",
                 (now, row["goal_id"]),
             )
-            # Stop assigning pending tasks (in-flight Muse calls may finish externally but are ignored)
+            # v5 Page 6 Step 4: Dispatched attempts stay CONSUMED even after cancellation;
+            # only unconsumed reserved attempts (proven not sent) are released.
+            conn.execute(
+                """
+                UPDATE cinema_take_attempts
+                SET status='cancelled_consumed', updated_at=?
+                WHERE project_id=? AND permit_consumed=1 AND status IN ('dispatched', 'in_flight')
+                """,
+                (now, project_id),
+            )
+            conn.execute(
+                """
+                UPDATE cinema_take_attempts
+                SET status='released_not_sent', reconciled=1, updated_at=?
+                WHERE project_id=? AND permit_consumed=0 AND status='reserved' AND provider_job_id IS NULL
+                """,
+                (now, project_id),
+            )
             cur = conn.execute(
                 "UPDATE tasks SET status='failed', feedback='Cancelled by video_cancel', attempt_count=max_retries, updated_at=? WHERE goal_id=? AND status IN ('pending', 'assigned')",
                 (now, row["goal_id"]),
@@ -1749,7 +3135,7 @@ class CinemaService:
                 sender_id=caller_owner_id,
                 recipient_id=None,
                 kind="system",
-                content=f"Cinema project {project_id} cancelled; stopped {cur.rowcount} queued/assigned task(s).",
+                content=f"Cinema project {project_id} cancelled; stopped {cur.rowcount} queued/assigned task(s). Already-dispatched budget remains consumed.",
             )
             return {
                 "project_id": project_id,

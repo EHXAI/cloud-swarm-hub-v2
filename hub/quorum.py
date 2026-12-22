@@ -35,7 +35,7 @@ def check_cinema_verifier_eligibility(
     task: TaskRecord,
     verifier: NodeRecord,
 ) -> tuple[bool, str]:
-    """Enforce Cinema Studio v3 reviewer policy (PDF v3 Pages 2, 6, 8)."""
+    """Enforce Cinema Architecture v5 reviewer policy even in `swarm` mode (v5 Pages 7, 11, 14)."""
     meta = task.cinema_meta or {}
     engine = str(meta.get("engine") or "muse_cinema").lower()
     tier = str(meta.get("quality_tier") or "pro").lower()
@@ -63,15 +63,15 @@ def check_cinema_verifier_eligibility(
                     False,
                     f"Tier '{tier}' forbids self-review: verifier '{verifier.id}' authored this shot.",
                 )
-            if renderer_id and verifier.id == renderer_id and tier == "standard":
+            if renderer_id and verifier.id == renderer_id:
                 return (
                     False,
-                    f"Tier 'standard' requires an independent Muse reviewer (cannot be renderer '{renderer_id}').",
+                    f"Tier '{tier}' requires an independent reviewer (cannot be renderer '{renderer_id}').",
                 )
         return (True, "ok")
 
     # Generative video, hybrid final review, video_edit, video_assembly, video_anchor:
-    # Must be Gemini/Antigravity with video_review capability and never the creator.
+    # Must be Gemini/Antigravity with video_review capability and independent from creator/renderer.
     if verifier.provider not in ("antigravity", "gemini"):
         return (
             False,
@@ -85,12 +85,12 @@ def check_cinema_verifier_eligibility(
     if author_id and verifier.id == author_id and task.kind not in ("video_anchor",):
         return (
             False,
-            f"Creator '{verifier.id}' cannot self-approve generative video task '{task.id}'.",
+            f"Creator '{verifier.id}' cannot self-approve generative/composite video task '{task.id}'.",
         )
-    if renderer_id and verifier.id == renderer_id and tier == "ultra":
+    if renderer_id and verifier.id == renderer_id and task.kind not in ("video_anchor",):
         return (
             False,
-            f"Ultra tier forbids renderer '{verifier.id}' from self-approving.",
+            f"Renderer '{verifier.id}' cannot self-approve generative/composite video task '{task.id}'.",
         )
     return (True, "ok")
 
