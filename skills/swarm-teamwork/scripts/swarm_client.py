@@ -212,6 +212,10 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--tags", default=None, help="Comma-separated tag list")
     r.add_argument("--model", default=None, help="Model name (e.g. neon, hydrogen, muse)")
     r.add_argument("--verifier-score", type=int, default=None, help="Weighted verifier score 1..20")
+    r.add_argument("--account-tag", default=None, help="Shared account tag for video_slots cap")
+    r.add_argument("--video-slots", type=int, default=None, help="Generative video slots (default 1)")
+    r.add_argument("--render-slots", type=int, default=None, help="Cloud render slots (default 1)")
+    r.add_argument("--execution-env", default=None, choices=["cloud", "local"])
 
     n = sub.add_parser("next")
     n.add_argument("--agent", required=True)
@@ -226,6 +230,7 @@ def build_parser() -> argparse.ArgumentParser:
     gc.add_argument("--title", required=True)
     gc.add_argument("--description", required=True)
     gc.add_argument("--repo-url", default=None)
+    gc.add_argument("--domain", default=None, choices=["code", "cinema"])
 
     gu = sub.add_parser("goal-update")
     gu.add_argument("--id", required=True)
@@ -316,6 +321,11 @@ def build_parser() -> argparse.ArgumentParser:
     nu.add_argument("--role", default=None, choices=["coordinator", "coder", "verifier"])
     nu.add_argument("--tier", default=None, choices=["high", "medium", "fast"])
     nu.add_argument("--max-slots", type=int, default=None)
+    nu.add_argument("--account-tag", default=None)
+    nu.add_argument("--video-slots", type=int, default=None)
+    nu.add_argument("--render-slots", type=int, default=None)
+    nu.add_argument("--execution-env", default=None, choices=["cloud", "local"])
+    nu.add_argument("--capabilities", default=None)
 
     tv = sub.add_parser("task-verify")
     tv.add_argument("--id", required=True)
@@ -326,6 +336,50 @@ def build_parser() -> argparse.ArgumentParser:
     tv.add_argument("--tests-passed", default=None, choices=["true", "false"])
     tv.add_argument("--syntax-ok", default=None, choices=["true", "false"])
     tv.add_argument("--checklist-json", default=None)
+    tv.add_argument("--asset-version", type=int, default=None)
+    tv.add_argument("--take-attempt-id", default=None)
+    tv.add_argument("--rubric-json", default=None)
+    tv.add_argument("--technical-ok", default=None, choices=["true", "false"])
+    tv.add_argument("--critical-defect", default=None, choices=["true", "false"])
+    tv.add_argument("--fix-recipe-json", default=None)
+    tv.add_argument("--replay-only", action="store_true")
+
+    # --- Cinema Studio v3 subcommands ---
+    np = sub.add_parser("node-probe")
+    np.add_argument("--agent", required=True)
+    np.add_argument("--file", default=None, help="JSON probe report file (reads stdin if omitted)")
+
+    vc = sub.add_parser("video-cooldown")
+    vc.add_argument("--agent", required=True)
+    vc.add_argument("--seconds", type=int, default=1800)
+    vc.add_argument("--reason", default="video_quota_exhausted")
+
+    cp = sub.add_parser("cinema-plan")
+    cp.add_argument("--project", required=True)
+    cp.add_argument("--file", default=None, help="Storyboard plan JSON file (reads stdin if omitted)")
+
+    ca = sub.add_parser("cinema-shot-action")
+    ca.add_argument("--shot", required=True)
+    ca.add_argument("--file", default=None, help="Shot action JSON file (reads stdin if omitted)")
+
+    cs = sub.add_parser("cinema-status")
+    cs.add_argument("--project", default=None)
+
+    cg = sub.add_parser("cinema-generate")
+    cg.add_argument("--file", default=None)
+    cg.add_argument("--prompt", default=None)
+    cg.add_argument("--duration", type=float, default=15.0)
+    cg.add_argument("--aspect-ratio", default="16:9")
+    cg.add_argument("--tier", default="pro", choices=["standard", "pro", "ultra"])
+
+    ce = sub.add_parser("cinema-edit")
+    ce.add_argument("--file", default=None, help="Edit request JSON file (reads stdin if omitted)")
+
+    cc = sub.add_parser("cinema-cancel")
+    cc.add_argument("--project", required=True)
+
+    mi = sub.add_parser("media-info")
+    mi.add_argument("--asset-id", required=True)
 
     return p
 
@@ -405,6 +459,14 @@ def main(argv: list[str] | None = None) -> int:
             gate.extend(["--model", args.model])
         if args.verifier_score is not None:
             gate.extend(["--verifier-score", str(args.verifier_score)])
+        if args.account_tag is not None:
+            gate.extend(["--account-tag", args.account_tag])
+        if args.video_slots is not None:
+            gate.extend(["--video-slots", str(args.video_slots)])
+        if args.render_slots is not None:
+            gate.extend(["--render-slots", str(args.render_slots)])
+        if args.execution_env is not None:
+            gate.extend(["--execution-env", args.execution_env])
         body = {
             "id": args.id,
             "name": args.name,
@@ -420,6 +482,14 @@ def main(argv: list[str] | None = None) -> int:
             body["model_name"] = args.model
         if args.verifier_score is not None:
             body["verifier_score"] = args.verifier_score
+        if args.account_tag is not None:
+            body["account_tag"] = args.account_tag
+        if args.video_slots is not None:
+            body["video_slots"] = args.video_slots
+        if args.render_slots is not None:
+            body["render_slots"] = args.render_slots
+        if args.execution_env is not None:
+            body["execution_env"] = args.execution_env
         res = client.invoke(gate, "POST", "/api/nodes/register", body)
     elif cmd == "next":
         gate = ["next", "--agent", args.agent, "--mode", args.mode]
@@ -441,14 +511,13 @@ def main(argv: list[str] | None = None) -> int:
         )
     elif cmd == "goal-create":
         gate = ["goal-create", "--title", args.title, "--description", args.description]
+        body = {"title": args.title, "description": args.description, "repo_url": args.repo_url}
         if args.repo_url:
             gate.extend(["--repo-url", args.repo_url])
-        res = client.invoke(
-            gate,
-            "POST",
-            "/api/goals",
-            {"title": args.title, "description": args.description, "repo_url": args.repo_url},
-        )
+        if args.domain is not None:
+            gate.extend(["--domain", args.domain])
+            body["domain"] = args.domain
+        res = client.invoke(gate, "POST", "/api/goals", body)
     elif cmd == "goal-update":
         gate = ["goal-update", "--id", args.id, "--status", args.status]
         res = client.invoke(gate, "PATCH", f"/api/goals/{urllib.parse.quote(args.id)}?status={args.status}")
@@ -593,6 +662,21 @@ def main(argv: list[str] | None = None) -> int:
         if args.max_slots is not None:
             gate.extend(["--max-slots", str(args.max_slots)])
             body["max_slots"] = args.max_slots
+        if args.account_tag is not None:
+            gate.extend(["--account-tag", args.account_tag])
+            body["account_tag"] = args.account_tag
+        if args.video_slots is not None:
+            gate.extend(["--video-slots", str(args.video_slots)])
+            body["video_slots"] = args.video_slots
+        if args.render_slots is not None:
+            gate.extend(["--render-slots", str(args.render_slots)])
+            body["render_slots"] = args.render_slots
+        if args.execution_env is not None:
+            gate.extend(["--execution-env", args.execution_env])
+            body["execution_env"] = args.execution_env
+        if args.capabilities is not None:
+            gate.extend(["--capabilities", args.capabilities])
+            body["capabilities"] = _split_csv(args.capabilities)
         res = client.invoke(
             gate, "PATCH", f"/api/nodes/{urllib.parse.quote(args.agent)}", body
         )
@@ -618,8 +702,119 @@ def main(argv: list[str] | None = None) -> int:
                 raise ValueError("--checklist-json must be a JSON object.")
             gate.extend(["--checklist-json", args.checklist_json])
             body["checklist"] = checklist
+        if args.asset_version is not None:
+            gate.extend(["--asset-version", str(args.asset_version)])
+            body["asset_version"] = args.asset_version
+        if args.take_attempt_id is not None:
+            gate.extend(["--take-attempt-id", args.take_attempt_id])
+            body["take_attempt_id"] = args.take_attempt_id
+        if args.rubric_json is not None:
+            rubric = json.loads(args.rubric_json)
+            if not isinstance(rubric, dict):
+                raise ValueError("--rubric-json must be a JSON object.")
+            gate.extend(["--rubric-json", args.rubric_json])
+            body["rubric_scores"] = rubric
+        if args.technical_ok is not None:
+            gate.extend(["--technical-ok", args.technical_ok])
+            body["technical_ok"] = args.technical_ok == "true"
+        if args.critical_defect is not None:
+            gate.extend(["--critical-defect", args.critical_defect])
+            body["critical_defect"] = args.critical_defect == "true"
+        if args.fix_recipe_json is not None:
+            fix_recipe = json.loads(args.fix_recipe_json)
+            if not isinstance(fix_recipe, dict):
+                raise ValueError("--fix-recipe-json must be a JSON object.")
+            gate.extend(["--fix-recipe-json", args.fix_recipe_json])
+            body["fix_recipe"] = fix_recipe
+        if args.replay_only:
+            gate.append("--replay-only")
+            body["replay_only"] = True
         res = client.invoke(
             gate, "POST", f"/api/tasks/{urllib.parse.quote(args.id)}/verify", body
+        )
+    elif cmd == "node-probe":
+        raw = open(args.file, encoding="utf-8").read() if args.file else sys.stdin.read()
+        payload = json.loads(raw)
+        res = client.invoke(
+            ["node-probe", "--agent", args.agent, "--stdin-json"],
+            "POST",
+            f"/api/nodes/{urllib.parse.quote(args.agent)}/probe",
+            payload,
+        )
+    elif cmd == "video-cooldown":
+        res = client.invoke(
+            ["video-cooldown", "--agent", args.agent, "--seconds", str(args.seconds), "--reason", args.reason],
+            "POST",
+            f"/api/nodes/{urllib.parse.quote(args.agent)}/video_cooldown",
+            {"cooldown_seconds": args.seconds, "reason": args.reason},
+        )
+    elif cmd == "cinema-plan":
+        raw = open(args.file, encoding="utf-8").read() if args.file else sys.stdin.read()
+        payload = json.loads(raw)
+        res = client.invoke(
+            ["cinema-plan", "--project", args.project],
+            "POST",
+            f"/api/cinema/projects/{urllib.parse.quote(args.project)}/plan",
+            payload,
+        )
+    elif cmd == "cinema-shot-action":
+        raw = open(args.file, encoding="utf-8").read() if args.file else sys.stdin.read()
+        payload = json.loads(raw)
+        res = client.invoke(
+            ["cinema-shot-action", "--shot", args.shot],
+            "POST",
+            f"/api/cinema/shots/{urllib.parse.quote(args.shot)}/action",
+            payload,
+        )
+    elif cmd == "cinema-status":
+        if args.project:
+            res = client.invoke(
+                ["cinema-status", "--project", args.project],
+                "GET",
+                f"/api/cinema/projects/{urllib.parse.quote(args.project)}",
+            )
+        else:
+            res = client.invoke(["cinema-status"], "GET", "/api/cinema/projects")
+    elif cmd == "cinema-generate":
+        if args.file:
+            payload = json.loads(open(args.file, encoding="utf-8").read())
+            res = client.invoke(["cinema-generate", "--stdin-json"], "POST", "/api/cinema/generate", payload)
+        else:
+            prompt = args.prompt or sys.stdin.read().strip()
+            payload = {
+                "prompt": prompt,
+                "duration_sec": args.duration,
+                "aspect_ratio": args.aspect_ratio,
+                "quality_tier": args.tier,
+            }
+            res = client.invoke(
+                [
+                    "cinema-generate",
+                    "--prompt", prompt,
+                    "--duration", str(args.duration),
+                    "--aspect-ratio", args.aspect_ratio,
+                    "--tier", args.tier,
+                ],
+                "POST",
+                "/api/cinema/generate",
+                payload,
+            )
+    elif cmd == "cinema-edit":
+        raw = open(args.file, encoding="utf-8").read() if args.file else sys.stdin.read()
+        payload = json.loads(raw)
+        res = client.invoke(["cinema-edit"], "POST", "/api/cinema/edit", payload)
+    elif cmd == "cinema-cancel":
+        res = client.invoke(
+            ["cinema-cancel", "--project", args.project],
+            "POST",
+            f"/api/cinema/projects/{urllib.parse.quote(args.project)}/cancel",
+            {},
+        )
+    elif cmd == "media-info":
+        res = client.invoke(
+            ["media-info", "--asset-id", args.asset_id],
+            "GET",
+            f"/api/cinema/media/{urllib.parse.quote(args.asset_id)}/info",
         )
     else:
         raise ValueError(f"Unsupported command: {cmd}")

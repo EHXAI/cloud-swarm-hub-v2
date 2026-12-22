@@ -11,6 +11,7 @@
       cmdGoal: "Launch a goal", cmdTask: "Create a task",
       cmdSwarm: "Message the swarm / open SWARM", cmdTeamwork: "Post to TEAMWORK board",
       cmdMode: "Switch collaboration mode",
+      cmdVideo: "Generate or edit a Cinema Studio video",
       cmdPolicy: "Set routing policy", cmdSwap: "Swap agent roles",
       cmdReconnect: "Reconnect live stream", cmdHelp: "Show commands",
       swarmTitle: "SWARM", teamworkTitle: "TEAMWORK", overviewTitle: "Overview",
@@ -42,6 +43,7 @@
       cmdGoal: "ثبت هدف جدید", cmdTask: "ساخت تسک",
       cmdSwarm: "پیام به تیم / باز کردن SWARM", cmdTeamwork: "ارسال به بورد TEAMWORK",
       cmdMode: "تغییر حالت همکاری",
+      cmdVideo: "ساخت یا ویرایش ویدیو در Cinema Studio",
       cmdPolicy: "تنظیم سیاست مسیریابی", cmdSwap: "تعویض نقش ایجنت‌ها",
       cmdReconnect: "اتصال مجدد جریان زنده", cmdHelp: "نمایش فرمان‌ها",
       swarmTitle: "SWARM", teamworkTitle: "TEAMWORK", overviewTitle: "نمای کلی",
@@ -84,6 +86,7 @@
     { cmd: "/goal", usage: "/goal <title> | <desc>", descKey: "cmdGoal" },
     { cmd: "/task", usage: "/task <title> | <owned_paths_csv> | <desc>", descKey: "cmdTask" },
     { cmd: "/mode", usage: "/mode swarm|teamwork|high_precision", descKey: "cmdMode" },
+    { cmd: "/video", usage: "/video <prompt> | <dur_s> | <aspect> | <standard|pro|ultra>", descKey: "cmdVideo" },
     { cmd: "/policy", usage: "/policy save_ag|balanced|all_hands", descKey: "cmdPolicy" },
     { cmd: "/swap", usage: "/swap <node_a> <node_b>", descKey: "cmdSwap" },
     { cmd: "/reconnect", usage: "/reconnect", descKey: "cmdReconnect" },
@@ -132,6 +135,39 @@
       case "precision":
         if (!rest) return { kind: "mode", mode: "high_precision", view: "high_precision" };
         return { kind: "message", view: "high_precision", text: rest };
+      case "cinema":
+        if (!rest) return { kind: "view", view: "cinema" };
+        return { kind: "video_generate", prompt: rest, duration_sec: 15, aspect_ratio: "16:9", quality_tier: "pro" };
+      case "video": {
+        if (!rest) return { kind: "view", view: "cinema" };
+        if (/^edit\s+/i.test(rest)) {
+          var editBody = rest.replace(/^edit\s+/i, "").trim();
+          var ep = splitPiped(editBody);
+          var range = (ep[1] || "0-4").match(/^(\d+(?:\.\d+)?)\s*[-:]\s*(\d+(?:\.\d+)?)$/);
+          var startSec = range ? Number(range[1]) : 0;
+          var endSec = range ? Number(range[2]) : 4;
+          if (!ep[0] || !ep[2] || endSec <= startSec) return { kind: "noop", reason: "invalid_video_edit" };
+          return {
+            kind: "video_edit",
+            project_id: ep[0],
+            start_sec: startSec,
+            end_sec: endSec,
+            instruction: ep.slice(2).join(" | "),
+          };
+        }
+        var vp = splitPiped(rest);
+        var durVal = vp[1] ? Number(String(vp[1]).replace(/s$/i, "")) : 15;
+        var aspectVal = ["16:9", "9:16", "1:1"].indexOf(vp[2]) !== -1 ? vp[2] : "16:9";
+        var tierRaw = (vp[3] || "pro").toLowerCase();
+        var tierVal = ["standard", "pro", "ultra"].indexOf(tierRaw) !== -1 ? tierRaw : "pro";
+        return {
+          kind: "video_generate",
+          prompt: vp[0],
+          duration_sec: Number.isFinite(durVal) && durVal >= 2 ? durVal : 15,
+          aspect_ratio: aspectVal,
+          quality_tier: tierVal,
+        };
+      }
       case "mode": {
         var modeName = rest.split(/\s+/)[0];
         if (["swarm", "teamwork", "high_precision"].indexOf(modeName) === -1) {

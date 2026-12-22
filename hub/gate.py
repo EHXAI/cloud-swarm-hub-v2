@@ -56,6 +56,18 @@ ALLOWED_COMMANDS = frozenset(
         "mode",
         "node-update",
         "task-verify",
+        # Cinema Studio v3 commands (strict allowlist; zero shell execution).
+        "media-push",
+        "media-pull",
+        "media-info",
+        "node-probe",
+        "video-cooldown",
+        "cinema-plan",
+        "cinema-shot-action",
+        "cinema-status",
+        "cinema-generate",
+        "cinema-edit",
+        "cinema-cancel",
     }
 )
 
@@ -151,6 +163,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_reg.add_argument("--tags", default=None, help="Comma-separated tag list")
     p_reg.add_argument("--model", default=None, help="Model name (e.g. neon, hydrogen, muse)")
     p_reg.add_argument("--verifier-score", type=int, default=None, help="Weighted verifier score 1..20")
+    p_reg.add_argument("--account-tag", default=None, help="Shared account tag for video_slots cap")
+    p_reg.add_argument("--video-slots", type=int, default=None, help="Generative video slots (default 1)")
+    p_reg.add_argument("--render-slots", type=int, default=None, help="Cloud render/FFmpeg slots (default 1)")
+    p_reg.add_argument("--execution-env", default=None, choices=["cloud", "local"])
 
     p_hb = sub.add_parser("heartbeat")
     p_hb.add_argument("--agent", required=True)
@@ -172,6 +188,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_goal.add_argument("--title", required=True)
     p_goal.add_argument("--description", default=None)
     p_goal.add_argument("--repo-url", default=None)
+    p_goal.add_argument("--domain", default=None, choices=["code", "cinema"])
     p_goal.add_argument("--stdin-json", action="store_true")
 
     p_gupd = sub.add_parser("goal-update")
@@ -257,6 +274,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_node_upd.add_argument("--role", default=None, choices=["coordinator", "coder", "verifier"])
     p_node_upd.add_argument("--tier", default=None, choices=["high", "medium", "fast"])
     p_node_upd.add_argument("--max-slots", type=int, default=None)
+    p_node_upd.add_argument("--account-tag", default=None)
+    p_node_upd.add_argument("--video-slots", type=int, default=None)
+    p_node_upd.add_argument("--render-slots", type=int, default=None)
+    p_node_upd.add_argument("--execution-env", default=None, choices=["cloud", "local"])
+    p_node_upd.add_argument("--capabilities", default=None)
 
     p_verify = sub.add_parser("task-verify")
     p_verify.add_argument("--id", required=True)
@@ -267,6 +289,61 @@ def build_parser() -> argparse.ArgumentParser:
     p_verify.add_argument("--tests-passed", default=None, choices=["true", "false"])
     p_verify.add_argument("--syntax-ok", default=None, choices=["true", "false"])
     p_verify.add_argument("--checklist-json", default=None)
+    p_verify.add_argument("--asset-version", type=int, default=None)
+    p_verify.add_argument("--take-attempt-id", default=None)
+    p_verify.add_argument("--rubric-json", default=None)
+    p_verify.add_argument("--technical-ok", default=None, choices=["true", "false"])
+    p_verify.add_argument("--critical-defect", default=None, choices=["true", "false"])
+    p_verify.add_argument("--fix-recipe-json", default=None)
+    p_verify.add_argument("--replay-only", action="store_true")
+
+    # --- Cinema Studio v3 subcommands ---
+    p_mpush = sub.add_parser("media-push")
+    p_mpush.add_argument("--action", required=True, choices=["init", "chunk", "complete"])
+
+    p_mpull = sub.add_parser("media-pull")
+    p_mpull.add_argument("--asset-id", required=True)
+    p_mpull.add_argument("--offset", type=int, default=0)
+    p_mpull.add_argument("--length", type=int, default=524288)
+
+    p_minfo = sub.add_parser("media-info")
+    p_minfo.add_argument("--asset-id", required=True)
+
+    p_probe = sub.add_parser("node-probe")
+    p_probe.add_argument("--agent", required=True)
+    p_probe.add_argument("--stdin-json", action="store_true")
+    p_probe.add_argument("--ffmpeg-ok", default=None, choices=["true", "false"])
+    p_probe.add_argument("--ffprobe-ok", default=None, choices=["true", "false"])
+    p_probe.add_argument("--mp4-transfer-ok", default=None, choices=["true", "false"])
+    p_probe.add_argument("--persian-font-ok", default=None, choices=["true", "false"])
+    p_probe.add_argument("--sample-render-ms", type=int, default=None)
+    p_probe.add_argument("--max-resolution", default=None)
+
+    p_vcd = sub.add_parser("video-cooldown")
+    p_vcd.add_argument("--agent", required=True)
+    p_vcd.add_argument("--seconds", type=int, default=1800)
+    p_vcd.add_argument("--reason", default="video_quota_exhausted")
+
+    p_cplan = sub.add_parser("cinema-plan")
+    p_cplan.add_argument("--project", required=True)
+
+    p_cact = sub.add_parser("cinema-shot-action")
+    p_cact.add_argument("--shot", required=True)
+
+    p_cstat = sub.add_parser("cinema-status")
+    p_cstat.add_argument("--project", default=None)
+
+    p_cgen = sub.add_parser("cinema-generate")
+    p_cgen.add_argument("--stdin-json", action="store_true")
+    p_cgen.add_argument("--prompt", default=None)
+    p_cgen.add_argument("--duration", type=float, default=15.0)
+    p_cgen.add_argument("--aspect-ratio", default="16:9")
+    p_cgen.add_argument("--tier", default="pro", choices=["standard", "pro", "ultra"])
+
+    sub.add_parser("cinema-edit")  # Reads CinemaEditRequest JSON from stdin
+
+    p_ccancel = sub.add_parser("cinema-cancel")
+    p_ccancel.add_argument("--project", required=True)
 
     return parser
 
@@ -329,12 +406,20 @@ def execute_gate(
             "capabilities": _split_csv(args.capabilities),
             "tags": _split_csv(args.tags),
         }
-        # Only include model/score when explicitly provided so the legacy
+        # Only include model/score/cinema fields when explicitly provided so the legacy
         # register payload stays byte-identical for existing clients/tests.
         if args.model is not None:
             payload["model_name"] = args.model
         if args.verifier_score is not None:
             payload["verifier_score"] = args.verifier_score
+        if args.account_tag is not None:
+            payload["account_tag"] = args.account_tag
+        if args.video_slots is not None:
+            payload["video_slots"] = args.video_slots
+        if args.render_slots is not None:
+            payload["render_slots"] = args.render_slots
+        if args.execution_env is not None:
+            payload["execution_env"] = args.execution_env
         return requester("POST", "/api/nodes/register", payload)
 
     if cmd == "heartbeat":
@@ -379,6 +464,8 @@ def execute_gate(
             if desc is None:
                 desc = (stdin_text if stdin_text is not None else sys.stdin.read()).strip()
             payload = {"title": args.title, "description": desc or args.title, "repo_url": args.repo_url}
+            if args.domain is not None:
+                payload["domain"] = args.domain
         return requester("POST", "/api/goals", payload)
 
     if cmd == "goal-update":
@@ -512,6 +599,16 @@ def execute_gate(
             payload["tier"] = args.tier
         if args.max_slots is not None:
             payload["max_slots"] = args.max_slots
+        if args.account_tag is not None:
+            payload["account_tag"] = args.account_tag
+        if args.video_slots is not None:
+            payload["video_slots"] = args.video_slots
+        if args.render_slots is not None:
+            payload["render_slots"] = args.render_slots
+        if args.execution_env is not None:
+            payload["execution_env"] = args.execution_env
+        if args.capabilities is not None:
+            payload["capabilities"] = _split_csv(args.capabilities)
         return requester(
             "PATCH", f"/api/nodes/{urllib.parse.quote(args.agent)}", payload
         )
@@ -531,9 +628,103 @@ def execute_gate(
             if not isinstance(checklist, dict):
                 raise ValueError("--checklist-json must be a JSON object.")
             payload["checklist"] = checklist
+        if args.asset_version is not None:
+            payload["asset_version"] = args.asset_version
+        if args.take_attempt_id is not None:
+            payload["take_attempt_id"] = args.take_attempt_id
+        if args.rubric_json is not None:
+            rubric = json.loads(args.rubric_json)
+            if not isinstance(rubric, dict):
+                raise ValueError("--rubric-json must be a JSON object.")
+            payload["rubric_scores"] = rubric
+        if args.technical_ok is not None:
+            payload["technical_ok"] = args.technical_ok == "true"
+        if args.critical_defect is not None:
+            payload["critical_defect"] = args.critical_defect == "true"
+        if args.fix_recipe_json is not None:
+            fix_recipe = json.loads(args.fix_recipe_json)
+            if not isinstance(fix_recipe, dict):
+                raise ValueError("--fix-recipe-json must be a JSON object.")
+            payload["fix_recipe"] = fix_recipe
+        if args.replay_only:
+            payload["replay_only"] = True
         return requester(
             "POST", f"/api/tasks/{urllib.parse.quote(args.id)}/verify", payload
         )
+
+    if cmd == "media-push":
+        payload = _read_stdin_json(stdin_text)
+        return requester("POST", f"/api/cinema/media/push/{args.action}", payload, timeout=90.0)
+
+    if cmd == "media-pull":
+        qs = urllib.parse.urlencode({"offset": args.offset, "length": args.length})
+        return requester(
+            "GET",
+            f"/api/cinema/media/{urllib.parse.quote(args.asset_id)}/chunk?{qs}",
+            timeout=90.0,
+        )
+
+    if cmd == "media-info":
+        return requester("GET", f"/api/cinema/media/{urllib.parse.quote(args.asset_id)}/info")
+
+    if cmd == "node-probe":
+        if args.stdin_json:
+            payload = _read_stdin_json(stdin_text)
+        else:
+            payload = {}
+            if args.ffmpeg_ok is not None:
+                payload["ffmpeg_ok"] = args.ffmpeg_ok == "true"
+            if args.ffprobe_ok is not None:
+                payload["ffprobe_ok"] = args.ffprobe_ok == "true"
+            if args.mp4_transfer_ok is not None:
+                payload["mp4_transfer_ok"] = args.mp4_transfer_ok == "true"
+            if args.persian_font_ok is not None:
+                payload["persian_font_ok"] = args.persian_font_ok == "true"
+            if args.sample_render_ms is not None:
+                payload["sample_render_ms"] = args.sample_render_ms
+            if args.max_resolution is not None:
+                payload["max_resolution"] = args.max_resolution
+        return requester("POST", f"/api/nodes/{urllib.parse.quote(args.agent)}/probe", payload)
+
+    if cmd == "video-cooldown":
+        return requester(
+            "POST",
+            f"/api/nodes/{urllib.parse.quote(args.agent)}/video_cooldown",
+            {"cooldown_seconds": args.seconds, "reason": args.reason},
+        )
+
+    if cmd == "cinema-plan":
+        payload = _read_stdin_json(stdin_text)
+        return requester("POST", f"/api/cinema/projects/{urllib.parse.quote(args.project)}/plan", payload)
+
+    if cmd == "cinema-shot-action":
+        payload = _read_stdin_json(stdin_text)
+        return requester("POST", f"/api/cinema/shots/{urllib.parse.quote(args.shot)}/action", payload)
+
+    if cmd == "cinema-status":
+        if args.project:
+            return requester("GET", f"/api/cinema/projects/{urllib.parse.quote(args.project)}")
+        return requester("GET", "/api/cinema/projects")
+
+    if cmd == "cinema-generate":
+        if args.stdin_json:
+            payload = _read_stdin_json(stdin_text)
+        else:
+            prompt = args.prompt or (stdin_text if stdin_text is not None else sys.stdin.read()).strip()
+            payload = {
+                "prompt": prompt,
+                "duration_sec": args.duration,
+                "aspect_ratio": args.aspect_ratio,
+                "quality_tier": args.tier,
+            }
+        return requester("POST", "/api/cinema/generate", payload)
+
+    if cmd == "cinema-edit":
+        payload = _read_stdin_json(stdin_text)
+        return requester("POST", "/api/cinema/edit", payload)
+
+    if cmd == "cinema-cancel":
+        return requester("POST", f"/api/cinema/projects/{urllib.parse.quote(args.project)}/cancel", {})
 
     raise PermissionError(f"Unhandled command: {cmd}")
 

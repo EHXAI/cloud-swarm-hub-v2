@@ -18,6 +18,9 @@ from hub.db import (
     utc_now,
 )
 from hub.models import (
+    CINEMA_MAX_GENERATIVE_TAKES,
+    CINEMA_TASK_KINDS,
+    CINEMA_TIER_POLICIES,
     OBSESSIVE_AUDIT_CHECKLIST,
     NextWorkResponse,
     NodeRecord,
@@ -26,7 +29,13 @@ from hub.models import (
     TaskRecord,
     TaskVerificationRecord,
 )
-from hub.quorum import build_mode_directive, redact_blind_verifications, select_parallel_verifiers
+from hub.quorum import (
+    build_mode_directive,
+    check_cinema_verifier_eligibility,
+    is_cinema_task,
+    redact_blind_verifications,
+    select_parallel_verifiers,
+)
 
 if TYPE_CHECKING:
     from hub.git_sync import GitSyncManager
@@ -41,13 +50,122 @@ def _has_healthy_provider(nodes: list[NodeRecord], provider: str, role: str = "c
     )
 
 
+def _cinema_task_matches_policy(
+    task: TaskRecord,
+    node: NodeRecord,
+    policy: RoutingPolicy,
+    all_nodes: list[NodeRecord],
+    now_dt=None,
+) -> tuple[bool, int]:
+    """Strict Cinema Studio v3 scheduler (PDF v3 Pages 2, 4, 8).
+
+    Enforces tier rules (`standard`/`pro`/`ultra`), cloud-only render execution,
+    independent `video_slots`/`render_slots`, and video cooldown isolation.
+    `save_ag` applies ONLY between already-eligible options; it NEVER overrides
+    Pro/Ultra Gemini authoring or Pro Muse-only rendering.
+    """
+    now_dt = now_dt or utc_now()
+    meta = task.cinema_meta or {}
+    engine = str(meta.get("engine") or "muse_cinema").lower()
+    tier = str(meta.get("quality_tier") or "pro").lower()
+    phase = str(meta.get("phase") or "planning").lower()
+    tier_policy = CINEMA_TIER_POLICIES.get(tier, CINEMA_TIER_POLICIES["pro"])
+    node_caps = {c.strip().lower() for c in node.capabilities if c.strip()}
+    req_caps = {c.strip().lower() for c in task.required_capabilities if c.strip()}
+
+    if phase in ("done", "needs_review", "cancelled"):
+        return (False, 0)
+    if meta.get("take_attempt_status") == "uncertain":
+        # Never auto-dispatch a duplicate take while previous attempt status is unknown
+        return (False, 0)
+
+    # 1. Keyframe anchor generation
+    if task.kind == "video_anchor":
+        if req_caps and not req_caps.issubset(node_caps):
+            return (False, 0)
+        if node.provider in ("antigravity", "gemini"):
+            return (True, 85)
+        if node.provider == "muse":
+            return (True, 65)
+        return (False, 0)
+
+    # 2. Code-driven authoring / concept design (`standard` -> Muse, `pro`/`ultra` -> Gemini/Antigravity)
+    if task.kind == "video_code" or phase in ("concept_select", "authoring"):
+        allowed_authors = tier_policy["author_providers"]
+        if node.provider not in allowed_authors:
+            return (False, 0)
+        if req_caps and not req_caps.issubset(node_caps):
+            return (False, 0)
+        score = 80
+        if meta.get("author_node_id") == node.id:
+            score += 25  # keep same author for code fixes
+        return (True, score)
+
+    # 3. Cloud rendering / FFmpeg mastering / assembly
+    if (
+        task.kind in ("video_render", "video_assembly")
+        or (task.kind == "video_edit" and engine == "ffmpeg_master")
+        or phase == "waiting_for_renderer"
+    ):
+        # Local personal computer connection NEVER grants cloud render permission (Page 4)
+        if node.execution_env != "cloud":
+            return (False, 0)
+        allowed_renderers = tier_policy["allowed_render_providers"]
+        if node.provider not in allowed_renderers:
+            return (False, 0)
+        if not ({"ffmpeg_code", "render"} & node_caps):
+            return (False, 0)
+        if req_caps and not req_caps.issubset(node_caps):
+            return (False, 0)
+        if node.render_slots <= 0 or node.active_render_slots >= node.render_slots:
+            return (False, 0)
+
+        # Rank eligible cloud renderers: queue headroom, probed speed, locality, then save_ag tie-break
+        score = 70 + max(0, node.render_slots - node.active_render_slots) * 8
+        if meta.get("renderer_node_id") == node.id:
+            score += 15  # prefer same node for preview + final render locality
+        if node.probe_report and isinstance(node.probe_report.get("sample_render_ms"), (int, float)):
+            ms = max(100, int(node.probe_report["sample_render_ms"]))
+            score += max(0, 20 - int(ms / 1000))
+        if policy == "save_ag" and node.provider == "muse":
+            score += 10  # save_ag tie-break ONLY among allowed renderers (e.g. Ultra)
+        return (True, score)
+
+    # 4. Generative video (`muse_cinema` or generative plate of `hybrid` / `video_edit`)
+    if node.provider != "muse" or node.execution_env != "cloud":
+        return (False, 0)
+    if not ({"video_gen", "video_edit"} & node_caps):
+        return (False, 0)
+    if req_caps and not req_caps.issubset(node_caps):
+        return (False, 0)
+    # Per-account cooldown check (pauses ONLY generative video_gen, not coding or render_slots!)
+    if node.video_quota_until:
+        try:
+            if parse_iso(node.video_quota_until) > now_dt:
+                return (False, 0)
+        except Exception:
+            pass
+    # Separate video_slots cap per Muse account across all tabs
+    if node.video_slots <= 0 or node.active_video_slots >= node.video_slots:
+        return (False, 0)
+    max_takes = int(meta.get("max_generative_takes") or CINEMA_MAX_GENERATIVE_TAKES)
+    gen_takes = int(meta.get("gen_take_count") or 0)
+    if max_takes <= 0 or gen_takes >= max_takes:
+        return (False, 0)
+    return (True, 90)
+
+
 def _task_matches_policy(
     task: TaskRecord,
     node: NodeRecord,
     policy: RoutingPolicy,
     all_nodes: list[NodeRecord],
+    now_dt=None,
 ) -> tuple[bool, int]:
     """Return (eligible, priority_score) for assigning `task` to `node`."""
+    if is_cinema_task(task):
+        return _cinema_task_matches_policy(task, node, policy, all_nodes, now_dt=now_dt)
+
     if task.required_capabilities:
         node_caps = {c.strip().lower() for c in node.capabilities if c.strip()}
         req_caps = {c.strip().lower() for c in task.required_capabilities if c.strip()}
@@ -229,7 +347,12 @@ def claim_next_work(
         policy = db.get_routing_policy(conn)
         node = db._row_to_node(conn, node_row)
         all_nodes = db.list_nodes(conn)
-        goal = db.get_active_goal(conn)
+        active_goals_fn = getattr(db, "get_active_goals", None)
+        active_goals = active_goals_fn(conn) if callable(active_goals_fn) else []
+        if not active_goals:
+            single_g = db.get_active_goal(conn)
+            active_goals = [single_g] if single_g else []
+        goal = active_goals[0] if active_goals else None
         context_dict = {c.key: c.value for c in db.list_context(conn)}
         collaboration_mode = _collaboration_mode(db, conn)
         mode_directive = build_mode_directive(collaboration_mode, node.role)  # type: ignore[arg-type]
@@ -254,14 +377,18 @@ def claim_next_work(
         role_changed = bool(node_row["role_changed_unread"])
         unread_msgs = db.get_unread_targeted_messages(conn, node_row, mark_read=claim)
 
-        # Fetch all tasks for the active goal
+        # Fetch tasks across ALL active goals (dual-domain: code + cinema run concurrently!)
         goal_tasks: list[TaskRecord] = []
-        if goal:
+        tasks_by_goal: dict[str, list[TaskRecord]] = {g.id: [] for g in active_goals}
+        if active_goals:
+            placeholders = ",".join("?" for _ in active_goals)
             trows = conn.execute(
-                "SELECT * FROM tasks WHERE goal_id=? ORDER BY wave ASC, priority DESC, created_at ASC",
-                (goal.id,),
+                f"SELECT * FROM tasks WHERE goal_id IN ({placeholders}) ORDER BY wave ASC, priority DESC, created_at ASC",
+                tuple(g.id for g in active_goals),
             ).fetchall()
             goal_tasks = [_to_task(db, r, conn) for r in trows]
+            for t in goal_tasks:
+                tasks_by_goal.setdefault(t.goal_id, []).append(t)
         tasks_by_id = {t.id: t for t in goal_tasks}
         swarm_sizing = _swarm_sizing(db, conn, collaboration_mode, all_nodes, goal_tasks)
 
@@ -287,31 +414,45 @@ def claim_next_work(
 
         # ---------- Role: Coordinator ----------
         if node.role == "coordinator":
-            if goal and not goal_tasks:
+            unplanned_goals = [g for g in active_goals if not tasks_by_goal.get(g.id)]
+            completed_goals = [
+                g
+                for g in active_goals
+                if tasks_by_goal.get(g.id) and all(t.status == "done" for t in tasks_by_goal[g.id])
+            ]
+            if unplanned_goals:
                 reasons.append("new_goal_needs_plan")
-            elif goal and goal_tasks and all(t.status == "done" for t in goal_tasks):
+                goal = unplanned_goals[0]
+            elif completed_goals:
                 reasons.append("all_tasks_done_review_goal")
+                goal = completed_goals[0]
             failed_tasks = [t for t in goal_tasks if t.status == "failed"]
             if failed_tasks:
                 reasons.append(f"failed_tasks:{len(failed_tasks)}")
                 claimed_tasks = failed_tasks
             if node.status != "draining":
                 # Small-pool anti-deadlock fallback: surface review tasks the
-                # online verifier pool cannot cover on its own.
+                # online verifier pool cannot cover on its own (respecting Cinema verifier eligibility).
                 pool_score = swarm_sizing.online_verifier_pool_score
-                fallback_reviews = [
-                    t
-                    for t in goal_tasks
-                    if t.status == "review"
-                    and (
+                fallback_reviews: list[TaskRecord] = []
+                for t in goal_tasks:
+                    if t.status != "review":
+                        continue
+                    if is_cinema_task(t):
+                        eligible_verifiers = [
+                            v for v in healthy_verifiers if check_cinema_verifier_eligibility(t, v)[0]
+                        ]
+                        if not eligible_verifiers and check_cinema_verifier_eligibility(t, node)[0]:
+                            fallback_reviews.append(t)
+                    elif (
                         len(healthy_verifiers) == 0
                         or pool_score < t.required_verify_score
                         or (
                             collaboration_mode == "high_precision"
                             and len(healthy_verifiers) < t.min_verify_passes
                         )
-                    )
-                ]
+                    ):
+                        fallback_reviews.append(t)
                 if fallback_reviews:
                     review_tasks.extend(fallback_reviews)
                     reasons.append(f"review_fallback:{len(fallback_reviews)}")
@@ -356,13 +497,6 @@ def claim_next_work(
 
             if node.status != "draining":
                 held_ids = {t.id for t in already_held}
-                # Slot cap preserves legacy semantics: single => 1; batch =>
-                # max_slots; auto with a lone max_slots=1 verifier => unlimited
-                # (that verifier drains the whole queue). Held leases count
-                # against the cap. select_parallel_verifiers also checks
-                # active_slots < max_slots, so pass a copy whose active_slots
-                # reflects this router-owned cap instead of the raw count
-                # (which would break the legacy unlimited case).
                 capped = len(healthy_verifiers) > 1 or node.max_slots > 1 or mode == "single"
                 cap = (1 if mode == "single" else node.max_slots) if capped else None
                 want_reviews = (
@@ -379,8 +513,6 @@ def claim_next_work(
                         verifs = round_verifs.get(t.id, [])
                         if any(v.verifier_id == agent_id for v in verifs):
                             continue  # already leased/submitted this round
-                        # A submitted reject / hard-gate failure will bounce at
-                        # the barrier; don't pile new leases onto the round.
                         if any(
                             v.verdict == "reject"
                             or v.syntax_ok is False
@@ -389,15 +521,21 @@ def claim_next_work(
                         ):
                             continue
                         coverage = verifs
+                        # Cinema tasks enforce exact tier independence inside check_cinema_verifier_eligibility
+                        excl = (
+                            None
+                            if is_cinema_task(t)
+                            else (
+                                t.assigned_to
+                                if collaboration_mode in ("teamwork", "high_precision")
+                                else None
+                            )
+                        )
                         selected = select_parallel_verifiers(
                             t,
                             [probe],
                             coverage,
-                            exclude_coder_id=(
-                                t.assigned_to
-                                if collaboration_mode in ("teamwork", "high_precision")
-                                else None
-                            ),
+                            exclude_coder_id=excl,
                         )
                         if selected:
                             covered = sum(
@@ -407,12 +545,6 @@ def claim_next_work(
                             )
                             need_by_id[t.id] = max(0, t.required_verify_score - covered)
                             available_reviews.append(t)
-                    # Best-fit first: a strong verifier should not waste its
-                    # weight over-covering a nearly-covered task when another
-                    # task still needs its full score (busy-Neon fallback:
-                    # Hydrogen+2xMuse co-lease the uncovered task while a
-                    # Muse completes Neon+Muse=8 on the first). Then strong
-                    # verifiers take highest-requirement tasks, then priority.
                     available_reviews.sort(
                         key=lambda t: (
                             0
@@ -433,8 +565,6 @@ def claim_next_work(
                         continue
                     inserted = False
                     if has_verif_table:
-                        # Clear an expired lease row for this verifier so the
-                        # UNIQUE(task, round, verifier) slot can be re-leased.
                         conn.execute(
                             """
                             DELETE FROM task_verifications
@@ -464,7 +594,6 @@ def claim_next_work(
                             ),
                         )
                         inserted = cur.rowcount > 0
-                    # Legacy compat: first lease in the round claims reviewer_id.
                     legacy_rowcount = 0
                     if inserted or not has_verif_table:
                         legacy_cur = conn.execute(
@@ -499,6 +628,7 @@ def claim_next_work(
                 if t.status == "failed"
                 and t.assigned_to == agent_id
                 and t.attempt_count < t.max_retries
+                and not (is_cinema_task(t) and (t.cinema_meta or {}).get("phase") == "needs_review")
                 and not _vote_flag(t, "awaiting_coordinator_intervention")
                 and not _vote_flag(t, "awaiting_tie_break")
             ]
@@ -513,14 +643,19 @@ def claim_next_work(
             available_slots = max(0, node.max_slots - node.active_slots)
             want_count = available_slots if effective_mode == "batch" else min(1, available_slots)
 
-            if node.status != "draining" and goal and want_count > 0:
-                incomplete_waves = sorted({t.wave for t in goal_tasks if t.status != "done"})
-                active_wave = incomplete_waves[0] if incomplete_waves else None
+            if node.status != "draining" and active_goals and want_count > 0:
+                # Per-goal active wave so code and cinema goals never block each other!
+                active_wave_by_goal: dict[str, int | None] = {}
+                for g in active_goals:
+                    gt = tasks_by_goal.get(g.id, [])
+                    inc = sorted({t.wave for t in gt if t.status != "done"})
+                    active_wave_by_goal[g.id] = inc[0] if inc else None
+
                 locked_paths = _locked_paths_for_other_agents(conn, agent_id)
                 batch_paths: list[str] = []
+                batch_video_used = 0
+                batch_render_used = 0
 
-                # swarm = flat mesh (deps + owned_paths locks only, no wave
-                # gate); teamwork/high_precision = strict wave gate.
                 wave_gate = collaboration_mode in ("teamwork", "high_precision")
                 candidates: list[tuple[int, bool, TaskRecord]] = []
                 for t in goal_tasks:
@@ -532,24 +667,19 @@ def claim_next_work(
                         t, "awaiting_tie_break"
                     ):
                         continue  # blocked until the coordinator acts
-                    if wave_gate and active_wave is not None and t.wave > active_wave:
+                    g_wave = active_wave_by_goal.get(t.goal_id)
+                    if wave_gate and g_wave is not None and t.wave > g_wave:
                         continue
                     if not _deps_satisfied(t, tasks_by_id):
                         continue
-                    eligible, score = _task_matches_policy(t, node, policy, all_nodes)
+                    eligible, score = _task_matches_policy(t, node, policy, all_nodes, now_dt=now_dt)
                     if eligible:
-                        # Retry preference: the previous coder (who holds the
-                        # context from the rejected round) is strongly boosted
-                        # to the front. Boost only — policy eligibility, deps,
-                        # wave gate and path locks still apply, so a previous
-                        # coder who is no longer eligible never force-claims.
                         is_previous = bool(
                             t.vote_summary
                             and t.vote_summary.get("previous_coder") == agent_id
                         )
                         candidates.append((score, is_previous, t))
 
-                # Previous coder first, then explicit priority, policy score, FIFO
                 candidates.sort(
                     key=lambda c: (not c[1], -c[2].priority, -c[0], c[2].created_at)
                 )
@@ -559,21 +689,87 @@ def claim_next_work(
                         break
                     if paths_overlap(cand.owned_paths, locked_paths) or paths_overlap(cand.owned_paths, batch_paths):
                         continue
+
+                    # Enforce independent Cinema video_slots and render_slots within a single batch claim
+                    cand_is_cinema = is_cinema_task(cand)
+                    c_meta = dict(cand.cinema_meta or {}) if cand_is_cinema else {}
+                    c_engine = str(c_meta.get("engine") or "").lower()
+                    c_phase = str(c_meta.get("phase") or "").lower()
+                    consumes_video_slot = (
+                        cand_is_cinema
+                        and cand.kind in ("video_shot", "video_edit")
+                        and c_engine == "muse_cinema"
+                        and c_phase not in ("authoring", "concept_select")
+                    )
+                    consumes_render_slot = (
+                        cand_is_cinema
+                        and (
+                            cand.kind in ("video_render", "video_assembly")
+                            or (cand.kind == "video_edit" and c_engine == "ffmpeg_master")
+                            or c_phase == "waiting_for_renderer"
+                        )
+                    )
+                    if consumes_video_slot and (node.active_video_slots + batch_video_used) >= node.video_slots:
+                        continue
+                    if consumes_render_slot and (node.active_render_slots + batch_render_used) >= node.render_slots:
+                        continue
+
                     if claim:
                         branch = (
                             f"swarm/{agent_id}/{cand.id}"
-                            if node.transport == "git_branch"
+                            if (node.transport == "git_branch" and not cand_is_cinema)
                             else None
                         )
-                        cur = conn.execute(
-                            """
-                            UPDATE tasks
-                            SET status='assigned', assigned_to=?, branch_name=COALESCE(branch_name, ?),
-                                lease_expires_at=?, attempt_count=attempt_count + 1, updated_at=?
-                            WHERE id=? AND status='pending'
-                            """,
-                            (agent_id, branch, lease_until, now, cand.id),
-                        )
+                        if cand_is_cinema:
+                            shot_id = c_meta.get("shot_id")
+                            if consumes_render_slot:
+                                c_meta["phase"] = "rendering"
+                                c_meta["renderer_node_id"] = agent_id
+                                c_meta["waiting_reason"] = None
+                            elif cand.kind == "video_code" or c_phase in ("authoring", "concept_select"):
+                                c_meta["author_node_id"] = agent_id
+                                c_meta["waiting_reason"] = None
+                            elif consumes_video_slot:
+                                c_meta["phase"] = "rendering"
+                                c_meta["renderer_node_id"] = agent_id
+                                c_meta["waiting_reason"] = None
+                            cur = conn.execute(
+                                """
+                                UPDATE tasks
+                                SET status='assigned', assigned_to=?, branch_name=COALESCE(branch_name, ?),
+                                    lease_expires_at=?, attempt_count=attempt_count + 1,
+                                    cinema_meta_json=?, updated_at=?
+                                WHERE id=? AND status='pending'
+                                """,
+                                (agent_id, branch, lease_until, json.dumps(c_meta), now, cand.id),
+                            )
+                            if cur.rowcount > 0 and shot_id:
+                                conn.execute(
+                                    """
+                                    UPDATE cinema_shots
+                                    SET phase=?, author_node_id=COALESCE(?, author_node_id),
+                                        renderer_node_id=COALESCE(?, renderer_node_id),
+                                        waiting_reason=NULL, updated_at=?
+                                    WHERE id=?
+                                    """,
+                                    (
+                                        c_meta.get("phase", c_phase or "rendering"),
+                                        c_meta.get("author_node_id"),
+                                        c_meta.get("renderer_node_id"),
+                                        now,
+                                        shot_id,
+                                    ),
+                                )
+                        else:
+                            cur = conn.execute(
+                                """
+                                UPDATE tasks
+                                SET status='assigned', assigned_to=?, branch_name=COALESCE(branch_name, ?),
+                                    lease_expires_at=?, attempt_count=attempt_count + 1, updated_at=?
+                                WHERE id=? AND status='pending'
+                                """,
+                                (agent_id, branch, lease_until, now, cand.id),
+                            )
                         if cur.rowcount > 0:
                             updated_row = conn.execute("SELECT * FROM tasks WHERE id=?", (cand.id,)).fetchone()
                             if updated_row:
@@ -581,12 +777,33 @@ def claim_next_work(
                     else:
                         newly_claimed_tasks.append(cand)
                     batch_paths.extend(cand.owned_paths)
+                    if consumes_video_slot:
+                        batch_video_used += 1
+                    if consumes_render_slot:
+                        batch_render_used += 1
 
                 if newly_claimed_tasks:
                     claimed_tasks.extend(newly_claimed_tasks)
                     reasons.append(f"assigned_tasks:{len(newly_claimed_tasks)}")
 
-            if include_workspace and goal:
+            # Cinema review fallback for non-verifier nodes when no dedicated verifier matches
+            # (e.g. Standard 2-Muse setup or Pro 1-Gemini+1-Muse setup).
+            if node.status != "draining" and not claimed_tasks:
+                for t in goal_tasks:
+                    if t.status != "review" or not is_cinema_task(t):
+                        continue
+                    verifs = _current_round_verifications(db, conn, t, now_dt)
+                    if any(v.verdict == "leased" and v.verifier_id != agent_id for v in verifs):
+                        continue
+                    eligible_verifiers = [
+                        v for v in healthy_verifiers if check_cinema_verifier_eligibility(t, v)[0]
+                    ]
+                    if not eligible_verifiers and check_cinema_verifier_eligibility(t, node)[0]:
+                        review_tasks.append(t)
+                if review_tasks:
+                    reasons.append(f"cinema_review_queue:{len(review_tasks)}")
+
+            if include_workspace and active_goals:
                 existing_active = [
                     t
                     for t in goal_tasks
@@ -597,6 +814,20 @@ def claim_next_work(
                 if added:
                     claimed_tasks.extend(added)
                     reasons.append(f"active_tasks:{len(added)}")
+
+        # Keep returned `goal` aligned with the claimed work's goal when multiple domains are active
+        if claimed_tasks:
+            first_gid = claimed_tasks[0].goal_id
+            for g in active_goals:
+                if g.id == first_gid:
+                    goal = g
+                    break
+        elif review_tasks:
+            first_gid = review_tasks[0].goal_id
+            for g in active_goals:
+                if g.id == first_gid:
+                    goal = g
+                    break
 
         actionable = bool(reasons)
         delivery_id: str | None = None

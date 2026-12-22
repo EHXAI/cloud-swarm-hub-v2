@@ -28,6 +28,7 @@ Inspect the returned JSON fields `id`, `role`, and `transport`; export the alloc
   - `role == "coder"` and `transport == "git_branch"` → Read `references/coder_git.md`
   - `role == "coder"` and `transport == "bundle"` (Muse) → Read `references/coder_bundle.md`
   - `role == "verifier"` → Read `references/verifier.md`
+  - Any `domain == "cinema"` goal or `video_*` task → Read `references/cinema.md` (and use `scripts/muse_media.py` on cloud nodes only)
 
 ## 3. Execution Loop by Platform
 

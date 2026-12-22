@@ -46,6 +46,7 @@
   let liveFallback = null;
   const Studio = window.SwarmGeminiStudio || null;
   const Pipeline = window.SwarmPipelineStudio || null;
+  const CinemaStudio = window.SwarmCinemaStudio || null;
 
   const I18N = {
     en: {
@@ -163,6 +164,12 @@
       toastTaskQueued: "Task queued", toastTaskUpdated: "Task updated",
       toastPolicySet: "Routing policy updated", toastSwapped: "Roles updated",
       toastNoGoal: "Create an active Goal first",
+      viewCinema: "Cinema Studio",
+      cinemaSubtitle: "Zero-VPS multi-engine video studio",
+      toastVideoQueued: "Cinema project created",
+      toastVideoEditQueued: "Non-destructive edit queued",
+      toastVideoImported: "Media uploaded to Cinema Media Store",
+      toastVideoCancelled: "Cinema project cancelled",
     },
     fa: {
       authTitle: "اتصال به Cloud Swarm Hub",
@@ -279,6 +286,12 @@
       toastTaskQueued: "تسک در صف ثبت شد", toastTaskUpdated: "تسک به‌روزرسانی شد",
       toastPolicySet: "سیاست توزیع تغییر کرد", toastSwapped: "نقش‌ها تغییر کرد",
       toastNoGoal: "ابتدا یک هدف فعال ثبت کنید",
+      viewCinema: "استودیو سینما",
+      cinemaSubtitle: "استودیوی فیلم‌سازی چندموتوره بدون رندر روی سرور",
+      toastVideoQueued: "پروژه سینمایی ثبت شد",
+      toastVideoEditQueued: "نسخه‌ی ویرایش غیرمخرب ثبت شد",
+      toastVideoImported: "رسانه در مخزن Cinema آپلود شد",
+      toastVideoCancelled: "پروژه سینمایی لغو شد",
     },
   };
 
@@ -387,7 +400,7 @@
   const COLLABORATION_MODES = ["swarm", "teamwork", "high_precision"];
 
   function setView(view) {
-    currentView = ["overview", "swarm", "teamwork", "high_precision"].includes(view) ? view : "overview";
+    currentView = (["overview", "swarm", "teamwork", "high_precision"].includes(view) || view === "cinema") ? view : "overview";
     document.body.dataset.view = currentView;
     try { localStorage.setItem("cloud_swarm_view", currentView); } catch (_) {}
     document.querySelectorAll(".view-tab").forEach((btn) => {
@@ -777,6 +790,73 @@
         if (!input) return;
         input.value = (input.value ? input.value + " " : "") + snippet;
         input.focus();
+      });
+    }
+
+    // Cinema Studio v3 host (uses the exact same unified CinemaService API as MCP)
+    const cinemaHost = $("cinema-studio-root");
+    if (cinemaHost && CinemaStudio && typeof CinemaStudio.renderCinemaStudio === "function") {
+      CinemaStudio.renderCinemaStudio(cinemaHost, state, {
+        lang,
+        escapeHtml,
+        token,
+        onGenerate: async (payload) => {
+          try {
+            await api("POST", "/api/cinema/generate", payload);
+            notify(t("toastVideoQueued"), "ok");
+          } catch (err) {
+            notify(err.message, "error");
+          }
+        },
+        onEdit: async (payload) => {
+          try {
+            await api("POST", "/api/cinema/edit", payload);
+            notify(t("toastVideoEditQueued"), "ok");
+          } catch (err) {
+            notify(err.message, "error");
+          }
+        },
+        onImportFile: async (file, kind) => {
+          try {
+            const ticketRes = await api("POST", "/api/cinema/import", {
+              mode: "upload_ticket",
+              filename: file.name,
+              kind: kind || "video",
+              expected_size_bytes: file.size,
+            });
+            const putResp = await fetch(ticketRes.upload_url, {
+              method: "PUT",
+              body: file,
+            });
+            if (!putResp.ok) {
+              const errTxt = await putResp.text();
+              throw new Error(errTxt || `Upload HTTP ${putResp.status}`);
+            }
+            notify(t("toastVideoImported"), "ok");
+          } catch (err) {
+            notify(err.message, "error");
+          }
+        },
+        onDownloadResult: async (projectId) => {
+          try {
+            const res = await api("GET", `/api/cinema/projects/${encodeURIComponent(projectId)}/result`);
+            if (res && res.ready && res.download_url) {
+              window.open(res.download_url, "_blank", "noopener");
+            } else {
+              notify((res && res.waiting_reason) || t("toastError"), "warn");
+            }
+          } catch (err) {
+            notify(err.message, "error");
+          }
+        },
+        onCancelProject: async (projectId) => {
+          try {
+            await api("POST", `/api/cinema/projects/${encodeURIComponent(projectId)}/cancel`, {});
+            notify(t("toastVideoCancelled"), "ok");
+          } catch (err) {
+            notify(err.message, "error");
+          }
+        },
       });
     }
 
@@ -1395,6 +1475,28 @@
         }],
       });
       notify(t("toastTaskQueued"), "ok");
+      return;
+    }
+    if (parsed.kind === "video_generate") {
+      await api("POST", "/api/cinema/generate", {
+        prompt: parsed.prompt,
+        duration_sec: parsed.duration_sec || 15,
+        aspect_ratio: parsed.aspect_ratio || "16:9",
+        quality_tier: parsed.quality_tier || "pro",
+      });
+      setView("cinema");
+      notify(t("toastVideoQueued"), "ok");
+      return;
+    }
+    if (parsed.kind === "video_edit") {
+      await api("POST", "/api/cinema/edit", {
+        project_id: parsed.project_id,
+        start_sec: parsed.start_sec,
+        end_sec: parsed.end_sec,
+        instruction: parsed.instruction,
+      });
+      setView("cinema");
+      notify(t("toastVideoEditQueued"), "ok");
       return;
     }
     if (parsed.kind === "message") {

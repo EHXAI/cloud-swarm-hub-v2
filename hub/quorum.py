@@ -9,6 +9,13 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from hub.models import (
+    CINEMA_HARD_REJECT_AXIS_SCORE,
+    CINEMA_MAX_GENERATIVE_TAKES,
+    CINEMA_MIN_AXIS_SCORE,
+    CINEMA_MIN_TOTAL_SCORE,
+    CINEMA_RUBRIC_AXES,
+    CINEMA_TASK_KINDS,
+    CINEMA_TIER_POLICIES,
     CollaborationMode,
     MAX_CODER_REJECT_CYCLES,
     MAX_COORDINATOR_INTERVENTIONS,
@@ -18,6 +25,136 @@ from hub.models import (
     TaskRecord,
     TaskVerificationRecord,
 )
+
+
+def is_cinema_task(task: TaskRecord) -> bool:
+    return task.kind in CINEMA_TASK_KINDS or bool(task.cinema_meta)
+
+
+def check_cinema_verifier_eligibility(
+    task: TaskRecord,
+    verifier: NodeRecord,
+) -> tuple[bool, str]:
+    """Enforce Cinema Studio v3 reviewer policy (PDF v3 Pages 2, 6, 8)."""
+    meta = task.cinema_meta or {}
+    engine = str(meta.get("engine") or "muse_cinema").lower()
+    tier = str(meta.get("quality_tier") or "pro").lower()
+    policy = CINEMA_TIER_POLICIES.get(tier, CINEMA_TIER_POLICIES["pro"])
+    author_id = meta.get("author_node_id") or task.assigned_to
+    renderer_id = meta.get("renderer_node_id")
+    review_stage = str(meta.get("review_stage") or "").lower()
+    caps = {c.strip().lower() for c in verifier.capabilities if c.strip()}
+
+    # Code-driven motion graphics or code layer of hybrid uses tier reviewer policy
+    is_code_layer = (
+        task.kind in ("video_code", "video_render")
+        and (engine == "motion_code" or review_stage == "code_layer")
+    )
+    if is_code_layer:
+        allowed_providers = policy["reviewer_providers"]
+        if verifier.provider not in allowed_providers:
+            return (
+                False,
+                f"Tier '{tier}' requires reviewer provider in {allowed_providers}, got '{verifier.provider}'.",
+            )
+        if policy["independent_reviewer"]:
+            if author_id and verifier.id == author_id:
+                return (
+                    False,
+                    f"Tier '{tier}' forbids self-review: verifier '{verifier.id}' authored this shot.",
+                )
+            if renderer_id and verifier.id == renderer_id and tier == "standard":
+                return (
+                    False,
+                    f"Tier 'standard' requires an independent Muse reviewer (cannot be renderer '{renderer_id}').",
+                )
+        return (True, "ok")
+
+    # Generative video, hybrid final review, video_edit, video_assembly, video_anchor:
+    # Must be Gemini/Antigravity with video_review capability and never the creator.
+    if verifier.provider not in ("antigravity", "gemini"):
+        return (
+            False,
+            f"Generative/composite video review requires Gemini/Antigravity, got '{verifier.provider}'.",
+        )
+    if "video_review" not in caps:
+        return (
+            False,
+            f"Verifier '{verifier.id}' lacks required 'video_review' capability.",
+        )
+    if author_id and verifier.id == author_id and task.kind not in ("video_anchor",):
+        return (
+            False,
+            f"Creator '{verifier.id}' cannot self-approve generative video task '{task.id}'.",
+        )
+    if renderer_id and verifier.id == renderer_id and tier == "ultra":
+        return (
+            False,
+            f"Ultra tier forbids renderer '{verifier.id}' from self-approving.",
+        )
+    return (True, "ok")
+
+
+def evaluate_cinema_rubric(
+    rubric_scores: dict[str, int | None] | None,
+    technical_ok: bool | None,
+    critical_defect: bool,
+    verdict: str,
+) -> dict[str, Any]:
+    """Evaluate Cinema Studio v3 5-axis rubric with N/A denominator normalization (Pages 5-6).
+
+    - Each active axis is scored 0..20; N/A (None/omitted) axes are dropped from the denominator.
+    - Normalized score Q = round(5 * mean(active_axes), 2) in [0, 100].
+    - Acceptance requires: technical_ok != False, critical_defect == False, verdict != 'reject',
+      Q >= 82, and every active axis >= 14.
+    - Any active axis < 10 or technical_ok == False or critical_defect == True is a hard reject.
+    """
+    active: dict[str, int] = {}
+    if rubric_scores:
+        for axis, val in rubric_scores.items():
+            if val is None:
+                continue
+            axis_key = str(axis).strip().lower()
+            if axis_key not in CINEMA_RUBRIC_AXES:
+                raise ValueError(f"Unknown Cinema rubric axis '{axis}'. Allowed: {CINEMA_RUBRIC_AXES}")
+            score_val = int(val)
+            if not (0 <= score_val <= 20):
+                raise ValueError(f"Rubric score for '{axis_key}' must be between 0 and 20.")
+            active[axis_key] = score_val
+
+    quality_score: float | None = None
+    if active:
+        quality_score = round(5.0 * (sum(active.values()) / len(active)), 2)
+
+    hard_reject_reasons: list[str] = []
+    if technical_ok is False:
+        hard_reject_reasons.append("technical_preflight_failed")
+    if critical_defect:
+        hard_reject_reasons.append("critical_defect_detected")
+    for ax, sc in active.items():
+        if sc < CINEMA_HARD_REJECT_AXIS_SCORE:
+            hard_reject_reasons.append(f"axis_below_10:{ax}={sc}")
+
+    soft_reject_reasons: list[str] = []
+    if active:
+        if quality_score is not None and quality_score < CINEMA_MIN_TOTAL_SCORE:
+            soft_reject_reasons.append(f"score_below_82:{quality_score}")
+        for ax, sc in active.items():
+            if CINEMA_HARD_REJECT_AXIS_SCORE <= sc < CINEMA_MIN_AXIS_SCORE:
+                soft_reject_reasons.append(f"axis_below_14:{ax}={sc}")
+
+    if verdict == "reject":
+        soft_reject_reasons.append("verifier_rejected")
+
+    hard_reject = bool(hard_reject_reasons)
+    approved = not hard_reject and not soft_reject_reasons
+    return {
+        "approved": approved,
+        "hard_reject": hard_reject,
+        "quality_score": quality_score,
+        "active_axes": active,
+        "reasons": hard_reject_reasons + soft_reject_reasons,
+    }
 
 
 @dataclass
@@ -82,6 +219,7 @@ def select_parallel_verifiers(
     - Strong-first when strong verifiers are idle (e.g. Neon(6) + Muse(2) = 8).
     - Automatic light fallback when strong verifiers are busy (e.g. Hydrogen(4) + 2*Muse(2) = 8 or 4*Muse(2) = 8).
     - Never selects a verifier already leased/submitted in this round or matching exclude_coder_id.
+    - For Cinema tasks, strictly enforces Cinema v3 tier/capability/independence rules.
     """
     already_ids = {v.verifier_id for v in existing_round_verifications}
     covered_score = sum(
@@ -99,14 +237,22 @@ def select_parallel_verifiers(
     if need_score == 0 and need_passes == 0:
         return []
 
-    eligible = [
-        n
-        for n in idle_verifiers
-        if n.id not in already_ids
-        and (not exclude_coder_id or n.id != exclude_coder_id)
-        and n.active_slots < n.max_slots
-        and n.status not in ("offline", "quota_exhausted", "draining")
-    ]
+    cinema = is_cinema_task(task)
+    eligible: list[NodeRecord] = []
+    for n in idle_verifiers:
+        if n.id in already_ids:
+            continue
+        if exclude_coder_id and n.id == exclude_coder_id:
+            continue
+        if n.active_slots >= n.max_slots:
+            continue
+        if n.status in ("offline", "quota_exhausted", "draining"):
+            continue
+        if cinema:
+            ok, _reason = check_cinema_verifier_eligibility(task, n)
+            if not ok:
+                continue
+        eligible.append(n)
     # Strong-first descending by verifier_score, then deterministic by id
     eligible.sort(key=lambda n: (-n.verifier_score, n.active_slots, n.id))
 
@@ -372,8 +518,11 @@ __all__ = [
     "OBSESSIVE_AUDIT_CHECKLIST",
     "RoundEvaluation",
     "build_mode_directive",
+    "check_cinema_verifier_eligibility",
     "compute_swarm_sizing",
+    "evaluate_cinema_rubric",
     "evaluate_verification_round",
+    "is_cinema_task",
     "redact_blind_verifications",
     "select_parallel_verifiers",
 ]
