@@ -14,16 +14,24 @@ from typing import Any
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.gzip import GZipMiddleware
-from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
+from hub.cinema import CinemaService
 from hub.config import HubConfig, load_config
 from hub.db import SwarmDB, short_id
 from hub.git_sync import GitSyncManager
 from hub.mcp_server import handle_mcp_request
+from hub.media_store import MediaStore
 from hub.models import (
     BoardMessageCreateRequest,
     BundleSubmissionRequest,
+    CinemaEditRequest,
+    CinemaGenerateRequest,
+    CinemaImportRequest,
+    CinemaPlanRequest,
+    CinemaShotActionRequest,
+    CinemaTokenCreateRequest,
     CollaborationModeUpdateRequest,
     ContextEntryRequest,
     DeliveryAckRequest,
@@ -31,6 +39,10 @@ from hub.models import (
     HeartbeatRequest,
     JoinPromptRequest,
     JoinPromptResponse,
+    MediaPushChunkRequest,
+    MediaPushCompleteRequest,
+    MediaPushInitRequest,
+    NodeProbeRequest,
     NodeRegisterRequest,
     NodeUpdateRequest,
     PolicyUpdateRequest,
@@ -39,6 +51,7 @@ from hub.models import (
     TaskBulkCreateRequest,
     TaskUpdateRequest,
     TaskVerifyRequest,
+    VideoCooldownRequest,
 )
 from hub.router import claim_next_work, handle_quota_exhausted
 
@@ -290,6 +303,17 @@ def create_app(config: HubConfig | None = None) -> FastAPI:
         auto_push=cfg.auto_push,
         git_ssh_command=cfg.git_ssh_command,
     )
+    media_store = MediaStore(
+        cfg.media_dir,
+        max_media_bytes=cfg.max_media_bytes,
+    )
+    cinema = CinemaService(
+        db=db,
+        media_store=media_store,
+        upload_ticket_ttl_seconds=cfg.upload_ticket_ttl_seconds,
+        download_ticket_ttl_seconds=cfg.download_ticket_ttl_seconds,
+        static_cinema_token=cfg.cinema_api_token,
+    )
     broker = LiveBroker()
     secret_slug = cfg.dashboard_path.strip("/")
     stealth_mode = bool(secret_slug)
@@ -332,6 +356,11 @@ def create_app(config: HubConfig | None = None) -> FastAPI:
             "bundles": [b.model_dump() for b in db.list_bundles(limit=30)],
             "messages": [m.model_dump() for m in db.list_messages(limit=120)],
             "context": [c.model_dump() for c in db.list_context()],
+            # Lightweight Cinema summaries only: IDs, phases, rubric scores (NEVER raw bytes or tickets).
+            "cinema_projects": [
+                p.model_dump()
+                for p in cinema.list_projects(caller_owner_id="admin", is_admin=True)
+            ],
             "metrics": db.get_metrics(repo_configured).model_dump(),
         }
 
@@ -366,7 +395,7 @@ def create_app(config: HubConfig | None = None) -> FastAPI:
 
     app = FastAPI(
         title="Cloud Swarm Hub",
-        version="2.0.0",
+        version="3.0.0",
         docs_url=None if stealth_mode else "/docs",
         redoc_url=None if stealth_mode else "/redoc",
         openapi_url=None if stealth_mode else "/openapi.json",
@@ -374,14 +403,15 @@ def create_app(config: HubConfig | None = None) -> FastAPI:
     )
 
     class _SSESafeGZipMiddleware:
-        """Apply GZip compression to normal HTTP responses while bypassing SSE streams."""
+        """Apply GZip compression to normal HTTP responses while bypassing SSE and binary media streams."""
 
         def __init__(self, asgi_app: Any, minimum_size: int = 500) -> None:
             self.raw_app = asgi_app
             self.gzip_app = GZipMiddleware(asgi_app, minimum_size=minimum_size)
 
         async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
-            if scope.get("type") == "http" and scope.get("path", "").endswith("/api/events"):
+            path = scope.get("path", "") if scope.get("type") == "http" else ""
+            if path.endswith("/api/events") or "/api/cinema/media/" in path:
                 await self.raw_app(scope, receive, send)
                 return
             await self.gzip_app(scope, receive, send)
@@ -390,6 +420,8 @@ def create_app(config: HubConfig | None = None) -> FastAPI:
     app.state.config = cfg
     app.state.db = db
     app.state.git_sync = git_sync
+    app.state.media_store = media_store
+    app.state.cinema = cinema
     app.state.broker = broker
 
     def require_auth(
@@ -399,6 +431,34 @@ def create_app(config: HubConfig | None = None) -> FastAPI:
         provided = _extract_token(x_swarm_token, authorization)
         if not provided or not secrets.compare_digest(provided, cfg.api_token):
             raise HTTPException(status_code=401, detail="Invalid or missing SWARM_API_TOKEN.")
+
+    def _resolve_token_identity(provided: str | None) -> dict[str, Any] | None:
+        if not provided:
+            return None
+        if secrets.compare_digest(provided, cfg.api_token):
+            return {"scope": "admin", "owner_id": "admin", "is_admin": True}
+        return cinema.resolve_cinema_token(provided)
+
+    def resolve_cinema_auth(
+        x_swarm_token: str | None = Header(default=None),
+        authorization: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        provided = _extract_token(x_swarm_token, authorization)
+        identity = _resolve_token_identity(provided)
+        if not identity:
+            raise HTTPException(
+                status_code=401,
+                detail="Invalid or missing SWARM_API_TOKEN / Cinema token.",
+            )
+        return identity
+
+    def _cinema_http_exc(exc: Exception) -> HTTPException:
+        if isinstance(exc, PermissionError):
+            return HTTPException(status_code=403, detail=str(exc))
+        msg = str(exc)
+        if "not found" in msg.lower():
+            return HTTPException(status_code=404, detail=msg)
+        return HTTPException(status_code=400, detail=msg)
 
     class _RevalidateStaticFiles(StaticFiles):
         async def get_response(self, path: str, scope: Any) -> Any:
@@ -544,7 +604,15 @@ def create_app(config: HubConfig | None = None) -> FastAPI:
     # ---------- Goals ----------
     @app.post("/api/goals", dependencies=[Depends(require_auth)])
     async def create_goal(req: GoalCreateRequest) -> dict[str, Any]:
-        goal = await asyncio.to_thread(db.create_goal, req.title, req.description, req.repo_url)
+        goal = await asyncio.to_thread(
+            db.create_goal,
+            req.title,
+            req.description,
+            req.repo_url,
+            domain=req.domain,
+            owner_id=req.owner_id,
+            cinema_project_id=req.cinema_project_id,
+        )
         await broker.broadcast(
             "goal_created",
             await asyncio.to_thread(build_state_snapshot),
@@ -596,6 +664,11 @@ def create_app(config: HubConfig | None = None) -> FastAPI:
                 role=req.role,
                 tier=req.tier,
                 max_slots=req.max_slots,
+                account_tag=req.account_tag,
+                video_slots=req.video_slots,
+                render_slots=req.render_slots,
+                execution_env=req.execution_env,
+                capabilities=req.capabilities,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -655,6 +728,43 @@ def create_app(config: HubConfig | None = None) -> FastAPI:
             targets.add("coder")
         await broker.broadcast("failover", await asyncio.to_thread(build_state_snapshot), targets=targets)
         return result
+
+    @app.post("/api/nodes/{node_id}/video_cooldown", dependencies=[Depends(require_auth)])
+    async def video_cooldown(node_id: str, req: VideoCooldownRequest | None = None) -> dict[str, Any]:
+        body = req or VideoCooldownRequest()
+        if body.cooldown_seconds is not None:
+            effective_minutes = 0 if body.cooldown_seconds == 0 else max(1, (body.cooldown_seconds + 59) // 60)
+        else:
+            effective_minutes = body.cooldown_minutes
+        try:
+            result = await asyncio.to_thread(
+                db.set_video_cooldown,
+                node_id,
+                reason=body.reason,
+                cooldown_minutes=effective_minutes,
+                clear=body.clear,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        await broker.broadcast(
+            "video_cooldown_updated",
+            await asyncio.to_thread(build_state_snapshot),
+            targets={"coordinator", "coder"},
+        )
+        return result
+
+    @app.post("/api/nodes/{node_id}/probe", dependencies=[Depends(require_auth)])
+    async def record_node_probe(node_id: str, req: NodeProbeRequest) -> dict[str, Any]:
+        try:
+            node = await asyncio.to_thread(db.record_node_probe, node_id, req.model_dump())
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        await broker.broadcast(
+            "node_probed",
+            await asyncio.to_thread(build_state_snapshot),
+            targets={"coordinator", node_id},
+        )
+        return node.model_dump()
 
     @app.post("/api/join-prompt", dependencies=[Depends(require_auth)])
     async def join_prompt(req: JoinPromptRequest) -> dict[str, Any]:
@@ -721,6 +831,7 @@ def create_app(config: HubConfig | None = None) -> FastAPI:
                 resolution_mode=req.resolution_mode,
                 tie_break_verdict=req.tie_break_verdict,
                 coordinator_id=req.coordinator_id,
+                cinema_meta=req.cinema_meta,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -995,14 +1106,380 @@ def create_app(config: HubConfig | None = None) -> FastAPI:
         await broker.broadcast("roles_swapped", await asyncio.to_thread(build_state_snapshot), targets=targets)
         return {"nodes": [n.model_dump() for n in nodes]}
 
+    # ---------- Cinema Studio v3 & Media Store ----------
+    @app.post("/api/cinema/tokens", dependencies=[Depends(require_auth)])
+    async def create_cinema_token(req: CinemaTokenCreateRequest) -> dict[str, Any]:
+        try:
+            return await asyncio.to_thread(cinema.create_cinema_token, req)
+        except Exception as exc:
+            raise _cinema_http_exc(exc) from exc
+
+    @app.get("/api/cinema/tokens", dependencies=[Depends(require_auth)])
+    async def list_cinema_tokens() -> list[dict[str, Any]]:
+        tokens = await asyncio.to_thread(cinema.list_cinema_tokens)
+        return [t.model_dump() for t in tokens]
+
+    @app.delete("/api/cinema/tokens/{token_id}", dependencies=[Depends(require_auth)])
+    async def revoke_cinema_token(token_id: str) -> dict[str, bool]:
+        revoked = await asyncio.to_thread(cinema.revoke_cinema_token, token_id)
+        if not revoked:
+            raise HTTPException(status_code=404, detail="Cinema token not found.")
+        return {"revoked": True}
+
+    @app.post("/api/cinema/generate")
+    async def cinema_generate(
+        req: CinemaGenerateRequest,
+        auth: dict[str, Any] = Depends(resolve_cinema_auth),
+    ) -> dict[str, Any]:
+        try:
+            project = await asyncio.to_thread(
+                cinema.generate_video,
+                req,
+                caller_owner_id=auth["owner_id"],
+                is_admin=auth["is_admin"],
+            )
+        except Exception as exc:
+            raise _cinema_http_exc(exc) from exc
+        await broker.broadcast(
+            "cinema_project_created",
+            await asyncio.to_thread(build_state_snapshot),
+            targets={"coordinator"},
+        )
+        return project.model_dump()
+
+    @app.post("/api/cinema/edit")
+    async def cinema_edit(
+        req: CinemaEditRequest,
+        auth: dict[str, Any] = Depends(resolve_cinema_auth),
+    ) -> dict[str, Any]:
+        try:
+            project = await asyncio.to_thread(
+                cinema.edit_video,
+                req,
+                caller_owner_id=auth["owner_id"],
+                is_admin=auth["is_admin"],
+            )
+        except Exception as exc:
+            raise _cinema_http_exc(exc) from exc
+        await broker.broadcast(
+            "cinema_edit_created",
+            await asyncio.to_thread(build_state_snapshot),
+            targets={"coordinator", "coder"},
+        )
+        return project.model_dump()
+
+    @app.post("/api/cinema/import")
+    async def cinema_import(
+        req: CinemaImportRequest,
+        auth: dict[str, Any] = Depends(resolve_cinema_auth),
+    ) -> dict[str, Any]:
+        try:
+            res = await asyncio.to_thread(
+                cinema.import_media,
+                req,
+                caller_owner_id=auth["owner_id"],
+                is_admin=auth["is_admin"],
+            )
+        except Exception as exc:
+            raise _cinema_http_exc(exc) from exc
+        await broker.broadcast(
+            "cinema_media_imported",
+            await asyncio.to_thread(build_state_snapshot),
+            targets=set(),
+        )
+        return res
+
+    @app.get("/api/cinema/projects")
+    async def cinema_list_projects(
+        auth: dict[str, Any] = Depends(resolve_cinema_auth),
+    ) -> list[dict[str, Any]]:
+        projects = await asyncio.to_thread(
+            cinema.list_projects,
+            caller_owner_id=auth["owner_id"],
+            is_admin=auth["is_admin"],
+        )
+        return [p.model_dump() for p in projects]
+
+    @app.get("/api/cinema/projects/{project_id}")
+    async def cinema_project_status(
+        project_id: str,
+        auth: dict[str, Any] = Depends(resolve_cinema_auth),
+    ) -> dict[str, Any]:
+        try:
+            return await asyncio.to_thread(
+                cinema.get_project_status,
+                project_id,
+                caller_owner_id=auth["owner_id"],
+                is_admin=auth["is_admin"],
+            )
+        except Exception as exc:
+            raise _cinema_http_exc(exc) from exc
+
+    @app.get("/api/cinema/projects/{project_id}/result")
+    async def cinema_project_result(
+        project_id: str,
+        auth: dict[str, Any] = Depends(resolve_cinema_auth),
+    ) -> dict[str, Any]:
+        try:
+            return await asyncio.to_thread(
+                cinema.get_project_result,
+                project_id,
+                caller_owner_id=auth["owner_id"],
+                is_admin=auth["is_admin"],
+            )
+        except Exception as exc:
+            raise _cinema_http_exc(exc) from exc
+
+    @app.post("/api/cinema/projects/{project_id}/cancel")
+    async def cinema_project_cancel(
+        project_id: str,
+        auth: dict[str, Any] = Depends(resolve_cinema_auth),
+    ) -> dict[str, Any]:
+        try:
+            res = await asyncio.to_thread(
+                cinema.cancel_project,
+                project_id,
+                caller_owner_id=auth["owner_id"],
+                is_admin=auth["is_admin"],
+            )
+        except Exception as exc:
+            raise _cinema_http_exc(exc) from exc
+        await broker.broadcast(
+            "cinema_project_cancelled",
+            await asyncio.to_thread(build_state_snapshot),
+            targets={"coordinator", "coder"},
+        )
+        return res
+
+    @app.post("/api/cinema/projects/{project_id}/plan", dependencies=[Depends(require_auth)])
+    async def cinema_plan_storyboard(project_id: str, req: CinemaPlanRequest) -> dict[str, Any]:
+        try:
+            project = await asyncio.to_thread(
+                cinema.plan_storyboard,
+                project_id,
+                req,
+                caller_owner_id="admin",
+                is_admin=True,
+            )
+        except Exception as exc:
+            raise _cinema_http_exc(exc) from exc
+        await broker.broadcast(
+            "cinema_storyboard_planned",
+            await asyncio.to_thread(build_state_snapshot),
+            targets={"coordinator", "coder"},
+        )
+        return project.model_dump()
+
+    @app.post("/api/cinema/shots/{shot_id}/action", dependencies=[Depends(require_auth)])
+    async def cinema_shot_action(shot_id: str, req: CinemaShotActionRequest) -> dict[str, Any]:
+        try:
+            res = await asyncio.to_thread(cinema.perform_shot_action, shot_id, req)
+        except Exception as exc:
+            raise _cinema_http_exc(exc) from exc
+        targets: set[str] = {"coordinator"}
+        if req.action in ("deliver_asset", "submit_assembly"):
+            targets.add("verifier")
+        elif req.action in ("submit_code_bundle", "select_concept"):
+            targets.add("coder")
+        await broker.broadcast(
+            "cinema_shot_updated",
+            await asyncio.to_thread(build_state_snapshot),
+            targets=targets,
+        )
+        return res
+
+    # Resumable Media Store endpoints (zero VPS rendering/probing)
+    @app.post("/api/cinema/media/push/init")
+    async def cinema_media_push_init(
+        req: MediaPushInitRequest,
+        auth: dict[str, Any] = Depends(resolve_cinema_auth),
+    ) -> dict[str, Any]:
+        try:
+            return await asyncio.to_thread(
+                cinema.media_push_init,
+                req,
+                caller_owner_id=auth["owner_id"],
+                is_admin=auth["is_admin"],
+            )
+        except Exception as exc:
+            raise _cinema_http_exc(exc) from exc
+
+    @app.post("/api/cinema/media/push/chunk")
+    async def cinema_media_push_chunk(
+        req: MediaPushChunkRequest,
+        auth: dict[str, Any] = Depends(resolve_cinema_auth),
+    ) -> dict[str, Any]:
+        try:
+            return await asyncio.to_thread(
+                cinema.media_push_chunk,
+                req,
+                caller_owner_id=auth["owner_id"],
+                is_admin=auth["is_admin"],
+            )
+        except Exception as exc:
+            raise _cinema_http_exc(exc) from exc
+
+    @app.post("/api/cinema/media/push/complete")
+    async def cinema_media_push_complete(
+        req: MediaPushCompleteRequest,
+        auth: dict[str, Any] = Depends(resolve_cinema_auth),
+    ) -> dict[str, Any]:
+        try:
+            asset = await asyncio.to_thread(
+                cinema.media_push_complete,
+                req,
+                caller_owner_id=auth["owner_id"],
+                is_admin=auth["is_admin"],
+            )
+        except Exception as exc:
+            raise _cinema_http_exc(exc) from exc
+        await broker.broadcast(
+            "cinema_media_ready",
+            await asyncio.to_thread(build_state_snapshot),
+            targets=set(),
+        )
+        return asset.model_dump()
+
+    @app.get("/api/cinema/media/{asset_id}/info")
+    async def cinema_media_info(
+        asset_id: str,
+        auth: dict[str, Any] = Depends(resolve_cinema_auth),
+    ) -> dict[str, Any]:
+        try:
+            asset = await asyncio.to_thread(
+                cinema.media_info,
+                asset_id,
+                caller_owner_id=auth["owner_id"],
+                is_admin=auth["is_admin"],
+            )
+            return asset.model_dump()
+        except Exception as exc:
+            raise _cinema_http_exc(exc) from exc
+
+    @app.get("/api/cinema/media/{asset_id}/chunk")
+    async def cinema_media_pull_chunk(
+        asset_id: str,
+        offset: int = Query(default=0, ge=0),
+        length: int = Query(default=524288, ge=1, le=2097152),
+        auth: dict[str, Any] = Depends(resolve_cinema_auth),
+    ) -> dict[str, Any]:
+        try:
+            return await asyncio.to_thread(
+                cinema.media_pull_chunk,
+                asset_id,
+                offset=offset,
+                length=length,
+                caller_owner_id=auth["owner_id"],
+                is_admin=auth["is_admin"],
+            )
+        except Exception as exc:
+            raise _cinema_http_exc(exc) from exc
+
+    @app.put("/api/cinema/media/upload/{ticket}")
+    async def cinema_media_upload_ticket(
+        ticket: str,
+        request: Request,
+        x_expected_sha256: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        cl_header = request.headers.get("content-length")
+        if cl_header:
+            try:
+                if int(cl_header) > cfg.max_media_bytes:
+                    raise HTTPException(
+                        status_code=413,
+                        detail=f"Upload exceeds max_media_bytes ({cfg.max_media_bytes}).",
+                    )
+            except ValueError:
+                pass
+        raw = await request.body()
+        if len(raw) > cfg.max_media_bytes:
+            raise HTTPException(
+                status_code=413,
+                detail=f"Upload exceeds max_media_bytes ({cfg.max_media_bytes}).",
+            )
+        try:
+            asset = await asyncio.to_thread(
+                cinema.upload_via_ticket,
+                ticket,
+                raw,
+                expected_sha256=x_expected_sha256,
+            )
+        except Exception as exc:
+            raise _cinema_http_exc(exc) from exc
+        await broker.broadcast(
+            "cinema_media_uploaded",
+            await asyncio.to_thread(build_state_snapshot),
+            targets=set(),
+        )
+        return asset.model_dump()
+
+    @app.get("/api/cinema/media/download/{ticket}")
+    async def cinema_media_download_ticket(
+        ticket: str,
+        x_swarm_token: str | None = Header(default=None),
+        authorization: str | None = Header(default=None),
+    ) -> FileResponse:
+        try:
+            path, asset = await asyncio.to_thread(cinema.resolve_download_ticket, ticket)
+        except Exception as exc:
+            raise _cinema_http_exc(exc) from exc
+        provided = _extract_token(x_swarm_token, authorization)
+        if provided:
+            identity = _resolve_token_identity(provided)
+            if not identity:
+                raise HTTPException(status_code=401, detail="Invalid token.")
+            if not identity["is_admin"] and identity["owner_id"] != asset.owner_id:
+                raise HTTPException(
+                    status_code=403,
+                    detail="Access denied: download ticket belongs to another Cinema project owner.",
+                )
+        if not path.is_file():
+            raise HTTPException(status_code=404, detail="Media file missing on disk.")
+        return FileResponse(path=path, media_type=asset.mime_type, filename=asset.filename)
+
+    @app.get("/api/cinema/media/{asset_id}/stream")
+    async def cinema_media_stream(
+        asset_id: str,
+        token: str | None = Query(default=None),
+        x_swarm_token: str | None = Header(default=None),
+        authorization: str | None = Header(default=None),
+    ) -> FileResponse:
+        provided = token or _extract_token(x_swarm_token, authorization)
+        identity = _resolve_token_identity(provided)
+        if not identity:
+            raise HTTPException(status_code=401, detail="Invalid or missing token.")
+        try:
+            path, asset = await asyncio.to_thread(
+                cinema.resolve_asset_file,
+                asset_id,
+                caller_owner_id=identity["owner_id"],
+                is_admin=identity["is_admin"],
+            )
+        except Exception as exc:
+            raise _cinema_http_exc(exc) from exc
+        if not path.is_file():
+            raise HTTPException(status_code=404, detail="Media file missing on disk.")
+        return FileResponse(path=path, media_type=asset.mime_type, filename=asset.filename)
+
     # ---------- Remote MCP Endpoint ----------
-    @app.post("/mcp", dependencies=[Depends(require_auth)])
-    async def mcp_endpoint(request: Request) -> JSONResponse:
+    @app.post("/mcp")
+    async def mcp_endpoint(
+        request: Request,
+        auth: dict[str, Any] = Depends(resolve_cinema_auth),
+    ) -> JSONResponse:
         try:
             payload = await request.json()
         except Exception as exc:
             raise HTTPException(status_code=400, detail="Invalid JSON payload.") from exc
-        response, changed = await asyncio.to_thread(handle_mcp_request, payload, db=db, git_sync=git_sync)
+        response, changed = await asyncio.to_thread(
+            handle_mcp_request,
+            payload,
+            db=db,
+            git_sync=git_sync,
+            cinema=cinema,
+            scope=auth["scope"],
+            owner_id=auth["owner_id"],
+        )
         if changed:
             await broker.broadcast(
                 "mcp_action",

@@ -26,13 +26,20 @@ class HubConfig:
     ack_timeout_seconds: int = 120
     verifier_ratio: int = 4
     max_snapshot_bytes: int = 1_200_000
+    media_dir: Path = Path("./data/media")
+    max_media_bytes: int = 85_000_000
+    cinema_api_token: str | None = None
+    upload_ticket_ttl_seconds: int = 600
+    download_ticket_ttl_seconds: int = 600
 
 
 def load_config() -> HubConfig:
     repo_raw = os.environ.get("SWARM_REPO_DIR", "").strip()
     worktree_raw = os.environ.get("SWARM_WORKTREE_DIR", "./data/worktrees").strip()
     db_raw = os.environ.get("SWARM_DB_PATH", "./data/swarm.db").strip()
+    media_raw = os.environ.get("SWARM_MEDIA_DIR", "./data/media").strip()
     dash_raw = os.environ.get("SWARM_DASHBOARD_PATH", "").strip().strip("/")
+    cinema_tok = os.environ.get("SWARM_CINEMA_TOKEN", "").strip() or None
     policy = os.environ.get("SWARM_ROUTING_POLICY", "save_ag").strip()
     if policy not in {"save_ag", "balanced", "all_hands"}:
         policy = "save_ag"
@@ -55,4 +62,9 @@ def load_config() -> HubConfig:
         ack_timeout_seconds=int(os.environ.get("SWARM_ACK_TIMEOUT_SECONDS", "120")),
         verifier_ratio=max(1, int(os.environ.get("SWARM_VERIFIER_RATIO", "4"))),
         max_snapshot_bytes=int(os.environ.get("SWARM_MAX_SNAPSHOT_BYTES", "1200000")),
+        media_dir=Path(media_raw),
+        max_media_bytes=int(os.environ.get("SWARM_MAX_MEDIA_BYTES", "85000000")),
+        cinema_api_token=cinema_tok,
+        upload_ticket_ttl_seconds=int(os.environ.get("SWARM_UPLOAD_TICKET_TTL", "600")),
+        download_ticket_ttl_seconds=int(os.environ.get("SWARM_DOWNLOAD_TICKET_TTL", "600")),
     )

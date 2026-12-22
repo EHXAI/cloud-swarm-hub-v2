@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import json
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from hub.db import SwarmDB, short_id
 from hub.git_sync import GitSyncManager
 from hub.models import (
     BundleSubmissionRequest,
+    CinemaEditRequest,
+    CinemaGenerateRequest,
+    CinemaImportRequest,
     NodeRegisterRequest,
     RoleSwapRequest,
     TaskBulkCreateRequest,
@@ -16,6 +19,109 @@ from hub.models import (
     TaskVerifyRequest,
 )
 from hub.router import claim_next_work, handle_quota_exhausted
+
+if TYPE_CHECKING:
+    from hub.cinema import CinemaService
+
+CINEMA_MCP_TOOLS: list[dict[str, Any]] = [
+    {
+        "name": "video_generate",
+        "description": "Generate a new video project from a prompt. Supports duration, aspect ratio, quality tier (standard/pro/ultra), optional engine override, reference asset IDs, and idempotency_key.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["prompt"],
+            "properties": {
+                "prompt": {"type": "string"},
+                "title": {"type": "string"},
+                "duration_sec": {"type": "number", "minimum": 2, "maximum": 600, "default": 15},
+                "aspect_ratio": {"type": "string", "default": "9:16"},
+                "fps": {"type": "integer", "minimum": 12, "maximum": 60, "default": 24},
+                "quality_tier": {"type": "string", "enum": ["standard", "pro", "ultra"], "default": "pro"},
+                "engine_override": {"type": "string", "enum": ["muse_cinema", "motion_code", "hybrid", "ffmpeg_master"]},
+                "reference_asset_ids": {"type": "array", "items": {"type": "string"}},
+                "max_generative_takes": {"type": "integer", "minimum": 1, "maximum": 5, "default": 3},
+                "idempotency_key": {"type": "string"},
+            },
+        },
+    },
+    {
+        "name": "video_import",
+        "description": "Import a user image, audio, subtitle, or video file via upload_ticket, public source_url (SSRF-safe, no redirects), or SSH media_push.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["filename"],
+            "properties": {
+                "project_id": {"type": "string"},
+                "mode": {"type": "string", "enum": ["upload_ticket", "source_url", "media_push"], "default": "upload_ticket"},
+                "kind": {"type": "string", "enum": ["video", "image", "audio", "subtitle"], "default": "video"},
+                "filename": {"type": "string"},
+                "expected_size_bytes": {"type": "integer", "minimum": 1},
+                "expected_sha256": {"type": "string"},
+                "source_url": {"type": "string"},
+                "idempotency_key": {"type": "string"},
+            },
+        },
+    },
+    {
+        "name": "video_edit",
+        "description": "Create a non-destructive frame-exact edit revision on an existing project or imported video, preserving original audio and locked segments.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["instruction", "start_sec", "end_sec"],
+            "properties": {
+                "project_id": {"type": "string"},
+                "base_asset_id": {"type": "string"},
+                "base_revision_id": {"type": "string"},
+                "instruction": {"type": "string"},
+                "start_sec": {"type": "number", "minimum": 0},
+                "end_sec": {"type": "number", "exclusiveMinimum": 0},
+                "fps": {"type": "integer", "minimum": 12, "maximum": 60, "default": 24},
+                "keep_original_audio": {"type": "boolean", "default": True},
+                "locked_elements": {"type": "array", "items": {"type": "string"}},
+                "subtitle_only": {"type": "boolean", "default": False},
+                "allow_expand_window": {"type": "boolean", "default": False},
+                "quality_tier": {"type": "string", "enum": ["standard", "pro", "ultra"]},
+                "engine_override": {"type": "string", "enum": ["muse_cinema", "motion_code", "hybrid", "ffmpeg_master"]},
+                "idempotency_key": {"type": "string"},
+            },
+        },
+    },
+    {
+        "name": "video_status",
+        "description": "Inspect live phase, shot progress, tier, render environment, fix/take counters, and waiting or stop reasons for a Cinema project.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["project_id"],
+            "properties": {
+                "project_id": {"type": "string"},
+            },
+        },
+    },
+    {
+        "name": "video_result",
+        "description": "Fetch the approved final revision specs and a short-lived scoped download URL/ticket for a completed Cinema project.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["project_id"],
+            "properties": {
+                "project_id": {"type": "string"},
+            },
+        },
+    },
+    {
+        "name": "video_cancel",
+        "description": "Cancel a Cinema project, stopping new work assignment so late results are never auto-merged.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["project_id"],
+            "properties": {
+                "project_id": {"type": "string"},
+            },
+        },
+    },
+]
+
+CINEMA_TOOL_NAMES: frozenset[str] = frozenset(t["name"] for t in CINEMA_MCP_TOOLS)
 
 MCP_TOOLS: list[dict[str, Any]] = [
     {
@@ -35,6 +141,10 @@ MCP_TOOLS: list[dict[str, Any]] = [
                 "tags": {"type": "array", "items": {"type": "string"}},
                 "model_name": {"type": "string", "description": "Model name (e.g. neon=6, hydrogen=4, muse=2 verifier weight)."},
                 "verifier_score": {"type": "integer", "minimum": 1, "maximum": 20},
+                "account_tag": {"type": "string"},
+                "video_slots": {"type": "integer", "minimum": 0, "maximum": 10},
+                "render_slots": {"type": "integer", "minimum": 0, "maximum": 10},
+                "execution_env": {"type": "string", "enum": ["cloud", "local", "unknown"]},
             },
         },
     },
@@ -231,13 +341,21 @@ MCP_TOOLS: list[dict[str, Any]] = [
                                        "notes": {"type": "string"},
                                        "checklist": {"type": "object"},
                                        "tests_passed": {"type": "boolean"},
-                                       "syntax_ok": {"type": "boolean"}}},
+                                       "syntax_ok": {"type": "boolean"},
+                                       "asset_version": {"type": "integer", "minimum": 1},
+                                       "take_attempt_id": {"type": "string"},
+                                       "rubric_scores": {"type": "object"},
+                                       "technical_ok": {"type": "boolean"},
+                                       "critical_defect": {"type": "boolean"},
+                                       "fix_recipe": {"type": "object"},
+                                       "replay_only": {"type": "boolean"}}},
     },
     {
         "name": "get_metrics",
         "description": "Swarm metrics: nodes by role/provider/status, tasks by status, bundles, context entries.",
         "inputSchema": {"type": "object", "properties": {}},
     },
+    *CINEMA_MCP_TOOLS,
 ]
 
 
@@ -245,11 +363,15 @@ def handle_mcp_request(
     payload: dict[str, Any],
     db: SwarmDB,
     git_sync: GitSyncManager,
+    cinema: CinemaService | None = None,
+    scope: str = "admin",
+    owner_id: str = "admin",
 ) -> tuple[dict[str, Any], bool]:
     """Process a JSON-RPC 2.0 MCP message and return (response_dict, state_changed)."""
     req_id = payload.get("id")
     method = payload.get("method", "")
     params = payload.get("params") or {}
+    is_admin = scope == "admin"
 
     if method == "initialize":
         return (
@@ -258,7 +380,10 @@ def handle_mcp_request(
                 "id": req_id,
                 "result": {
                     "protocolVersion": "2024-11-05",
-                    "serverInfo": {"name": "cloud-swarm-hub", "version": "2.0.0"},
+                    "serverInfo": {
+                        "name": "cloud-swarm-hub",
+                        "version": "3.0.0" if cinema is not None else "2.0.0",
+                    },
                     "capabilities": {"tools": {}},
                 },
             },
@@ -266,11 +391,12 @@ def handle_mcp_request(
         )
 
     if method == "tools/list":
+        visible_tools = MCP_TOOLS if is_admin else CINEMA_MCP_TOOLS
         return (
             {
                 "jsonrpc": "2.0",
                 "id": req_id,
-                "result": {"tools": MCP_TOOLS},
+                "result": {"tools": visible_tools},
             },
             False,
         )
@@ -289,8 +415,55 @@ def handle_mcp_request(
     args = params.get("arguments") or {}
     state_changed = False
 
+    if not is_admin and tool_name not in CINEMA_TOOL_NAMES:
+        return (
+            {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {
+                    "code": -32003,
+                    "message": f"Forbidden: scoped Cinema token cannot call tool '{tool_name}'.",
+                },
+            },
+            False,
+        )
+
     try:
-        if tool_name == "register_node":
+        if tool_name in CINEMA_TOOL_NAMES:
+            if cinema is None:
+                raise RuntimeError("Cinema Studio service is not enabled on this hub instance.")
+            if tool_name == "video_generate":
+                req = CinemaGenerateRequest(**args)
+                res = cinema.generate_video(
+                    req, caller_owner_id=owner_id, is_admin=is_admin
+                ).model_dump()
+                state_changed = True
+            elif tool_name == "video_import":
+                req = CinemaImportRequest(**args)
+                res = cinema.import_media(
+                    req, caller_owner_id=owner_id, is_admin=is_admin
+                )
+                state_changed = True
+            elif tool_name == "video_edit":
+                req = CinemaEditRequest(**args)
+                res = cinema.edit_video(
+                    req, caller_owner_id=owner_id, is_admin=is_admin
+                ).model_dump()
+                state_changed = True
+            elif tool_name == "video_status":
+                res = cinema.get_project_status(
+                    args["project_id"], caller_owner_id=owner_id, is_admin=is_admin
+                )
+            elif tool_name == "video_result":
+                res = cinema.get_project_result(
+                    args["project_id"], caller_owner_id=owner_id, is_admin=is_admin
+                )
+            elif tool_name == "video_cancel":
+                res = cinema.cancel_project(
+                    args["project_id"], caller_owner_id=owner_id, is_admin=is_admin
+                )
+                state_changed = True
+        elif tool_name == "register_node":
             req = NodeRegisterRequest(**{"id": "auto", **args})
             res = db.register_node(req).model_dump()
             state_changed = True
@@ -326,6 +499,7 @@ def handle_mcp_request(
                 resolution_mode=upd.resolution_mode,
                 tie_break_verdict=upd.tie_break_verdict,
                 coordinator_id=upd.coordinator_id,
+                cinema_meta=upd.cinema_meta,
             )
             if not updated:
                 raise ValueError(f"Task '{task_id}' not found.")
@@ -460,6 +634,11 @@ def handle_mcp_request(
                 role=args.get("role"),
                 tier=args.get("tier"),
                 max_slots=args.get("max_slots"),
+                account_tag=args.get("account_tag"),
+                video_slots=args.get("video_slots"),
+                render_slots=args.get("render_slots"),
+                execution_env=args.get("execution_env"),
+                capabilities=args.get("capabilities"),
             )
             if node is None:
                 raise ValueError(f"Node '{node_id}' not found.")
@@ -504,6 +683,15 @@ def handle_mcp_request(
                 },
             },
             state_changed,
+        )
+    except PermissionError as exc:
+        return (
+            {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": -32003, "message": str(exc)},
+            },
+            False,
         )
     except Exception as exc:
         return (

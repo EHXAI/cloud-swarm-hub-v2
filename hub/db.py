@@ -19,8 +19,12 @@ from hub.models import (
     BundleDetailRecord,
     BundleFile,
     BundleRecord,
+    CINEMA_MAX_GENERATIVE_TAKES,
+    CINEMA_TASK_KINDS,
+    CINEMA_TIER_POLICIES,
     CollaborationMode,
     ContextEntryRecord,
+    GoalDomain,
     GoalRecord,
     NodeRecord,
     NodeRegisterRequest,
@@ -38,7 +42,13 @@ from hub.models import (
     compute_default_verifier_score,
     compute_default_verify_targets,
 )
-from hub.quorum import compute_swarm_sizing, evaluate_verification_round
+from hub.quorum import (
+    check_cinema_verifier_eligibility,
+    compute_swarm_sizing,
+    evaluate_cinema_rubric,
+    evaluate_verification_round,
+    is_cinema_task,
+)
 
 MENTION_RE = re.compile(r"@([a-zA-Z0-9][a-zA-Z0-9._-]*)")
 
@@ -288,11 +298,143 @@ CREATE TABLE IF NOT EXISTS deliveries (
     acked INTEGER NOT NULL DEFAULT 0
 );
 
+CREATE TABLE IF NOT EXISTS media_assets (
+    id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL,
+    owner_id TEXT NOT NULL DEFAULT 'admin',
+    shot_id TEXT,
+    revision_id TEXT,
+    take_attempt_id TEXT,
+    kind TEXT NOT NULL,
+    filename TEXT NOT NULL,
+    mime_type TEXT NOT NULL,
+    storage_path TEXT NOT NULL,
+    sha256 TEXT,
+    size_bytes INTEGER NOT NULL DEFAULT 0,
+    expected_size_bytes INTEGER,
+    received_bytes INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'uploading',
+    version INTEGER NOT NULL DEFAULT 1,
+    metadata_json TEXT NOT NULL DEFAULT '{}',
+    created_by TEXT NOT NULL DEFAULT 'user',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS media_tickets (
+    token TEXT PRIMARY KEY,
+    ticket_type TEXT NOT NULL,
+    asset_id TEXT NOT NULL,
+    project_id TEXT NOT NULL,
+    owner_id TEXT NOT NULL DEFAULT 'admin',
+    expires_at TEXT NOT NULL,
+    used INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS cinema_projects (
+    id TEXT PRIMARY KEY,
+    goal_id TEXT NOT NULL,
+    owner_id TEXT NOT NULL DEFAULT 'admin',
+    idempotency_key TEXT,
+    request_hash TEXT,
+    title TEXT NOT NULL,
+    prompt TEXT NOT NULL,
+    mode TEXT NOT NULL DEFAULT 'generate',
+    duration_sec REAL NOT NULL DEFAULT 15.0,
+    aspect_ratio TEXT NOT NULL DEFAULT '9:16',
+    fps INTEGER NOT NULL DEFAULT 24,
+    quality_tier TEXT NOT NULL DEFAULT 'pro',
+    engine_override TEXT,
+    status TEXT NOT NULL DEFAULT 'queued',
+    waiting_reason TEXT,
+    current_revision_id TEXT,
+    base_asset_id TEXT,
+    final_asset_id TEXT,
+    max_generative_takes INTEGER NOT NULL DEFAULT 3,
+    reference_asset_ids_json TEXT NOT NULL DEFAULT '[]',
+    edit_spec_json TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS cinema_revisions (
+    id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL,
+    parent_revision_id TEXT,
+    version_number INTEGER NOT NULL DEFAULT 1,
+    mode TEXT NOT NULL DEFAULT 'generate',
+    instruction TEXT NOT NULL,
+    edit_spec_json TEXT,
+    status TEXT NOT NULL DEFAULT 'planning',
+    final_asset_id TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS cinema_shots (
+    id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL,
+    revision_id TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    seq_index INTEGER NOT NULL DEFAULT 1,
+    title TEXT NOT NULL,
+    prompt TEXT NOT NULL,
+    start_sec REAL NOT NULL DEFAULT 0.0,
+    end_sec REAL NOT NULL DEFAULT 6.0,
+    duration_sec REAL NOT NULL DEFAULT 6.0,
+    engine TEXT NOT NULL DEFAULT 'muse_cinema',
+    quality_tier TEXT NOT NULL DEFAULT 'pro',
+    phase TEXT NOT NULL DEFAULT 'planning',
+    depends_on_shot_ids_json TEXT NOT NULL DEFAULT '[]',
+    author_node_id TEXT,
+    renderer_node_id TEXT,
+    reviewer_node_id TEXT,
+    code_version INTEGER NOT NULL DEFAULT 0,
+    take_attempt_id TEXT,
+    gen_take_count INTEGER NOT NULL DEFAULT 0,
+    max_generative_takes INTEGER NOT NULL DEFAULT 3,
+    code_fix_count INTEGER NOT NULL DEFAULT 0,
+    max_code_fixes INTEGER NOT NULL DEFAULT 3,
+    asset_id TEXT,
+    asset_version INTEGER NOT NULL DEFAULT 0,
+    preview_asset_id TEXT,
+    contact_sheet_asset_id TEXT,
+    render_bundle_asset_id TEXT,
+    reference_asset_ids_json TEXT NOT NULL DEFAULT '[]',
+    concept_options_json TEXT NOT NULL DEFAULT '[]',
+    selected_concept_id TEXT,
+    edit_window_json TEXT,
+    waiting_reason TEXT,
+    last_score REAL,
+    last_rubric_json TEXT,
+    last_fix_recipe_json TEXT,
+    rejected_history_json TEXT NOT NULL DEFAULT '[]',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS cinema_tokens (
+    id TEXT PRIMARY KEY,
+    owner_id TEXT NOT NULL,
+    label TEXT NOT NULL,
+    token_hash TEXT UNIQUE NOT NULL,
+    token_preview TEXT NOT NULL,
+    revoked INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_tasks_goal_status ON tasks(goal_id, status);
 CREATE INDEX IF NOT EXISTS idx_tasks_assigned ON tasks(assigned_to, status);
 CREATE INDEX IF NOT EXISTS idx_messages_seq ON messages(seq);
 CREATE INDEX IF NOT EXISTS idx_task_verifications_task_round ON task_verifications(task_id, review_round);
 CREATE INDEX IF NOT EXISTS idx_task_verifications_verifier ON task_verifications(verifier_id, verdict);
+CREATE INDEX IF NOT EXISTS idx_media_assets_project ON media_assets(project_id, status);
+CREATE INDEX IF NOT EXISTS idx_media_assets_take ON media_assets(take_attempt_id);
+CREATE INDEX IF NOT EXISTS idx_cinema_projects_owner ON cinema_projects(owner_id, status);
+CREATE INDEX IF NOT EXISTS idx_cinema_projects_idem ON cinema_projects(owner_id, idempotency_key);
+CREATE INDEX IF NOT EXISTS idx_cinema_shots_project ON cinema_shots(project_id, seq_index);
+CREATE INDEX IF NOT EXISTS idx_cinema_shots_task ON cinema_shots(task_id);
 """
 
 NODE_MIGRATION_COLUMNS: list[tuple[str, str]] = [
@@ -303,6 +445,18 @@ NODE_MIGRATION_COLUMNS: list[tuple[str, str]] = [
     ("unacked_delivery_id", "TEXT"),
     ("model_name", "TEXT"),
     ("verifier_score", "INTEGER NOT NULL DEFAULT 5"),
+    ("account_tag", "TEXT NOT NULL DEFAULT 'default'"),
+    ("video_slots", "INTEGER NOT NULL DEFAULT 1"),
+    ("render_slots", "INTEGER NOT NULL DEFAULT 1"),
+    ("video_quota_until", "TEXT"),
+    ("execution_env", "TEXT NOT NULL DEFAULT 'cloud'"),
+    ("probe_report_json", "TEXT"),
+]
+
+GOAL_MIGRATION_COLUMNS: list[tuple[str, str]] = [
+    ("domain", "TEXT NOT NULL DEFAULT 'code'"),
+    ("owner_id", "TEXT NOT NULL DEFAULT 'admin'"),
+    ("cinema_project_id", "TEXT"),
 ]
 
 TASK_MIGRATION_COLUMNS: list[tuple[str, str]] = [
@@ -323,6 +477,17 @@ TASK_MIGRATION_COLUMNS: list[tuple[str, str]] = [
     ("coordinator_interventions", "INTEGER NOT NULL DEFAULT 0"),
     ("resolution_mode", "TEXT NOT NULL DEFAULT 'normal'"),
     ("vote_summary_json", "TEXT"),
+    ("cinema_meta_json", "TEXT"),
+]
+
+VERIFICATION_MIGRATION_COLUMNS: list[tuple[str, str]] = [
+    ("asset_version", "INTEGER"),
+    ("take_attempt_id", "TEXT"),
+    ("quality_score", "REAL"),
+    ("rubric_scores_json", "TEXT"),
+    ("technical_ok", "INTEGER"),
+    ("critical_defect", "INTEGER NOT NULL DEFAULT 0"),
+    ("fix_recipe_json", "TEXT"),
 ]
 
 
@@ -374,10 +539,15 @@ class SwarmDB:
             try:
                 conn.executescript(SCHEMA_SQL)
                 self._ensure_columns(conn, "nodes", NODE_MIGRATION_COLUMNS)
+                self._ensure_columns(conn, "goals", GOAL_MIGRATION_COLUMNS)
                 self._ensure_columns(conn, "tasks", TASK_MIGRATION_COLUMNS)
+                self._ensure_columns(conn, "task_verifications", VERIFICATION_MIGRATION_COLUMNS)
                 conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_reviewer ON tasks(reviewer_id, status)")
                 conn.execute(
                     "CREATE INDEX IF NOT EXISTS idx_deliveries_agent_acked ON deliveries(agent_id, acked, expires_at)"
+                )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_goals_domain_status ON goals(domain, status)"
                 )
                 conn.execute(
                     "INSERT OR IGNORE INTO settings(key, value) VALUES ('routing_policy', ?)",
@@ -510,9 +680,83 @@ class SwarmDB:
                 active_ids.add(r["task_id"])
         return len(active_ids)
 
+    def _count_active_video_slots(
+        self,
+        conn: sqlite3.Connection,
+        node_id: str,
+        account_tag: str | None = None,
+    ) -> int:
+        """Count active generative video tasks held by a node (or shared Muse account_tag)."""
+        rows = conn.execute(
+            """
+            SELECT t.id, t.kind, t.assigned_to, t.cinema_meta_json, n.account_tag AS acct
+            FROM tasks t
+            LEFT JOIN nodes n ON n.id = t.assigned_to
+            WHERE t.status IN ('assigned', 'in_progress')
+              AND t.kind IN ('video_shot', 'video_edit')
+            """
+        ).fetchall()
+        cnt = 0
+        for r in rows:
+            meta: dict[str, Any] = {}
+            if r["cinema_meta_json"]:
+                try:
+                    parsed = json.loads(r["cinema_meta_json"])
+                    if isinstance(parsed, dict):
+                        meta = parsed
+                except (ValueError, TypeError):
+                    meta = {}
+            engine = str(meta.get("engine") or "muse_cinema").lower()
+            phase = str(meta.get("phase") or "").lower()
+            is_generative = engine == "muse_cinema" or (
+                engine == "hybrid" and phase in ("planning", "rendering", "generative")
+            )
+            if not is_generative:
+                continue
+            if account_tag is not None:
+                if (r["acct"] or "default") == account_tag:
+                    cnt += 1
+            elif r["assigned_to"] == node_id:
+                cnt += 1
+        return cnt
+
+    def _count_active_render_slots(self, conn: sqlite3.Connection, node_id: str) -> int:
+        """Count active cloud render/assembly tasks currently held by a node."""
+        rows = conn.execute(
+            """
+            SELECT id, kind, cinema_meta_json
+            FROM tasks
+            WHERE assigned_to=? AND status IN ('assigned', 'in_progress')
+              AND kind IN ('video_render', 'video_assembly', 'video_code', 'video_edit')
+            """,
+            (node_id,),
+        ).fetchall()
+        cnt = 0
+        for r in rows:
+            meta: dict[str, Any] = {}
+            if r["cinema_meta_json"]:
+                try:
+                    parsed = json.loads(r["cinema_meta_json"])
+                    if isinstance(parsed, dict):
+                        meta = parsed
+                except (ValueError, TypeError):
+                    meta = {}
+            phase = str(meta.get("phase") or "").lower()
+            if r["kind"] in ("video_render", "video_assembly") or phase == "rendering":
+                cnt += 1
+        return cnt
+
     def _row_to_node(self, conn: sqlite3.Connection, row: sqlite3.Row) -> NodeRecord:
         keys = row.keys()
         tags_raw = row["tags_json"] if "tags_json" in keys and row["tags_json"] else "[]"
+        probe_report: dict[str, Any] | None = None
+        if "probe_report_json" in keys and row["probe_report_json"]:
+            try:
+                parsed_probe = json.loads(row["probe_report_json"])
+                probe_report = parsed_probe if isinstance(parsed_probe, dict) else None
+            except (ValueError, TypeError):
+                probe_report = None
+        acct = row["account_tag"] if "account_tag" in keys and row["account_tag"] else "default"
         return NodeRecord(
             id=row["id"],
             name=row["name"],
@@ -527,6 +771,14 @@ class SwarmDB:
             tags=json.loads(tags_raw),
             model_name=row["model_name"] if "model_name" in keys else None,
             verifier_score=int(row["verifier_score"]) if "verifier_score" in keys and row["verifier_score"] is not None else 5,
+            account_tag=acct,
+            video_slots=int(row["video_slots"]) if "video_slots" in keys and row["video_slots"] is not None else 1,
+            render_slots=int(row["render_slots"]) if "render_slots" in keys and row["render_slots"] is not None else 1,
+            active_video_slots=self._count_active_video_slots(conn, row["id"], account_tag=acct if row["provider"] == "muse" else None),
+            active_render_slots=self._count_active_render_slots(conn, row["id"]),
+            video_quota_until=row["video_quota_until"] if "video_quota_until" in keys else None,
+            execution_env=row["execution_env"] if "execution_env" in keys and row["execution_env"] else "cloud",
+            probe_report=probe_report,
             tasks_completed=int(row["tasks_completed"]) if "tasks_completed" in keys else 0,
             tasks_failed=int(row["tasks_failed"]) if "tasks_failed" in keys else 0,
             last_error=row["last_error"] if "last_error" in keys else None,
@@ -536,11 +788,15 @@ class SwarmDB:
         )
 
     def _row_to_goal(self, row: sqlite3.Row) -> GoalRecord:
+        keys = row.keys()
         return GoalRecord(
             id=row["id"],
             title=row["title"],
             description=row["description"],
             repo_url=row["repo_url"],
+            domain=row["domain"] if "domain" in keys and row["domain"] else "code",
+            owner_id=row["owner_id"] if "owner_id" in keys and row["owner_id"] else "admin",
+            cinema_project_id=row["cinema_project_id"] if "cinema_project_id" in keys else None,
             status=row["status"],
             current_wave=int(row["current_wave"]),
             created_at=row["created_at"],
@@ -566,6 +822,13 @@ class SwarmDB:
                 vote_summary = parsed if isinstance(parsed, dict) else None
             except (ValueError, TypeError):
                 vote_summary = None
+        cinema_meta: dict[str, Any] | None = None
+        if "cinema_meta_json" in keys and row["cinema_meta_json"]:
+            try:
+                parsed_cm = json.loads(row["cinema_meta_json"])
+                cinema_meta = parsed_cm if isinstance(parsed_cm, dict) else None
+            except (ValueError, TypeError):
+                cinema_meta = None
         verifications: list[TaskVerificationRecord] = []
         if conn is not None:
             verifications = self._list_task_verifications_conn(conn, row["id"])
@@ -605,6 +868,7 @@ class SwarmDB:
             result_summary=row["result_summary"],
             feedback=row["feedback"],
             lease_expires_at=row["lease_expires_at"],
+            cinema_meta=cinema_meta,
             created_by=row["created_by"],
             created_at=row["created_at"],
             updated_at=row["updated_at"],
@@ -619,6 +883,20 @@ class SwarmDB:
                 checklist = parsed if isinstance(parsed, dict) else {}
             except (ValueError, TypeError):
                 checklist = {}
+        rubric_scores: dict[str, int | None] | None = None
+        if "rubric_scores_json" in keys and row["rubric_scores_json"]:
+            try:
+                parsed_r = json.loads(row["rubric_scores_json"])
+                rubric_scores = parsed_r if isinstance(parsed_r, dict) else None
+            except (ValueError, TypeError):
+                rubric_scores = None
+        fix_recipe: dict[str, Any] | None = None
+        if "fix_recipe_json" in keys and row["fix_recipe_json"]:
+            try:
+                parsed_f = json.loads(row["fix_recipe_json"])
+                fix_recipe = parsed_f if isinstance(parsed_f, dict) else None
+            except (ValueError, TypeError):
+                fix_recipe = None
         return TaskVerificationRecord(
             id=row["id"],
             task_id=row["task_id"],
@@ -631,6 +909,13 @@ class SwarmDB:
             notes=row["notes"] if "notes" in keys else None,
             tests_passed=(bool(row["tests_passed"]) if "tests_passed" in keys and row["tests_passed"] is not None else None),
             syntax_ok=(bool(row["syntax_ok"]) if "syntax_ok" in keys and row["syntax_ok"] is not None else None),
+            asset_version=int(row["asset_version"]) if "asset_version" in keys and row["asset_version"] is not None else None,
+            take_attempt_id=row["take_attempt_id"] if "take_attempt_id" in keys else None,
+            quality_score=float(row["quality_score"]) if "quality_score" in keys and row["quality_score"] is not None else None,
+            rubric_scores=rubric_scores,
+            technical_ok=(bool(row["technical_ok"]) if "technical_ok" in keys and row["technical_ok"] is not None else None),
+            critical_defect=bool(row["critical_defect"]) if "critical_defect" in keys and row["critical_defect"] is not None else False,
+            fix_recipe=fix_recipe,
             lease_expires_at=row["lease_expires_at"] if "lease_expires_at" in keys else None,
             created_at=row["created_at"],
             updated_at=row["updated_at"],
@@ -745,15 +1030,41 @@ class SwarmDB:
 
     def _release_node_leases(self, conn: sqlite3.Connection, node_id: str, now: str) -> list[str]:
         held = conn.execute(
-            "SELECT id FROM tasks WHERE assigned_to=? AND status IN ('assigned', 'in_progress')",
+            "SELECT id, kind, cinema_meta_json FROM tasks WHERE assigned_to=? AND status IN ('assigned', 'in_progress')",
             (node_id,),
         ).fetchall()
-        released_ids = [r["id"] for r in held]
-        for tid in released_ids:
+        released_ids: list[str] = []
+        for r in held:
+            tid = r["id"]
+            meta: dict[str, Any] = {}
+            if r["cinema_meta_json"]:
+                try:
+                    parsed = json.loads(r["cinema_meta_json"])
+                    if isinstance(parsed, dict):
+                        meta = parsed
+                except (ValueError, TypeError):
+                    meta = {}
+            # Cinema v3 Page 6 & 8: releasing a node must NEVER auto-dispatch a duplicate
+            # generative take when a take_attempt_id is in-flight with unknown outcome.
+            if meta.get("take_attempt_id") and meta.get("take_attempt_status") == "in_flight":
+                meta["take_attempt_status"] = "uncertain"
+                meta["waiting_reason"] = "uncertain_take_reconcile"
+                conn.execute(
+                    "UPDATE tasks SET lease_expires_at=NULL, cinema_meta_json=?, updated_at=? WHERE id=?",
+                    (json.dumps(meta), now, tid),
+                )
+                shot_id = meta.get("shot_id")
+                if shot_id:
+                    conn.execute(
+                        "UPDATE cinema_shots SET waiting_reason='uncertain_take_reconcile', updated_at=? WHERE id=?",
+                        (now, shot_id),
+                    )
+                continue
             conn.execute(
                 "UPDATE tasks SET status='pending', assigned_to=NULL, lease_expires_at=NULL, updated_at=? WHERE id=?",
                 (now, tid),
             )
+            released_ids.append(tid)
         review_ids = [
             r["task_id"]
             for r in conn.execute(
@@ -962,6 +1273,10 @@ class SwarmDB:
             name = req.name or node_id
             caps_json = json.dumps(req.capabilities)
             tags_json = json.dumps(req.tags)
+            account_tag = (req.account_tag or "default").strip() or "default"
+            video_slots = int(req.video_slots)
+            render_slots = int(req.render_slots)
+            execution_env = req.execution_env or "cloud"
             existing_model = existing["model_name"] if existing and "model_name" in existing.keys() else None
             model_name = req.model_name if req.model_name is not None else existing_model
             if req.verifier_score is not None:
@@ -981,6 +1296,7 @@ class SwarmDB:
                     UPDATE nodes
                     SET name=?, provider=?, tier=?, role=?, transport=?, status='sleeping',
                         max_slots=?, capabilities_json=?, tags_json=?, model_name=?, verifier_score=?,
+                        account_tag=?, video_slots=?, render_slots=?, execution_env=?,
                         last_error=NULL, last_seen=?, role_changed_unread=?
                     WHERE id=?
                     """,
@@ -995,6 +1311,10 @@ class SwarmDB:
                         tags_json,
                         model_name,
                         verifier_score,
+                        account_tag,
+                        video_slots,
+                        render_slots,
+                        execution_env,
                         now,
                         role_changed,
                         node_id,
@@ -1007,9 +1327,10 @@ class SwarmDB:
                     """
                     INSERT INTO nodes(
                         id, name, provider, tier, role, transport, status, max_slots,
-                        capabilities_json, tags_json, model_name, verifier_score, last_seen, created_at,
-                        role_changed_unread, last_read_msg_seq
-                    ) VALUES (?, ?, ?, ?, ?, ?, 'sleeping', ?, ?, ?, ?, ?, ?, ?, 0, ?)
+                        capabilities_json, tags_json, model_name, verifier_score,
+                        account_tag, video_slots, render_slots, execution_env,
+                        last_seen, created_at, role_changed_unread, last_read_msg_seq
+                    ) VALUES (?, ?, ?, ?, ?, ?, 'sleeping', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
                     """,
                     (
                         node_id,
@@ -1023,6 +1344,10 @@ class SwarmDB:
                         tags_json,
                         model_name,
                         verifier_score,
+                        account_tag,
+                        video_slots,
+                        render_slots,
+                        execution_env,
                         now,
                         now,
                         max_seq,
@@ -1058,6 +1383,11 @@ class SwarmDB:
         role: RoleType | None = None,
         tier: TierType | None = None,
         max_slots: int | None = None,
+        capabilities: list[str] | None = None,
+        account_tag: str | None = None,
+        video_slots: int | None = None,
+        render_slots: int | None = None,
+        execution_env: str | None = None,
     ) -> NodeRecord | None:
         if verifier_score is not None and not (1 <= int(verifier_score) <= 20):
             raise ValueError("verifier_score must be between 1 and 20.")
@@ -1067,6 +1397,8 @@ class SwarmDB:
             raise ValueError(f"Invalid role '{role}'.")
         if tier is not None and tier not in ("high", "medium", "fast"):
             raise ValueError(f"Invalid tier '{tier}'.")
+        if execution_env is not None and execution_env not in ("cloud", "local", "unknown"):
+            raise ValueError(f"Invalid execution_env '{execution_env}'.")
         now = iso_now()
         with self.transaction() as conn:
             row = conn.execute("SELECT * FROM nodes WHERE id=?", (node_id,)).fetchone()
@@ -1084,6 +1416,11 @@ class SwarmDB:
                 new_score = int(row["verifier_score"]) if row["verifier_score"] is not None else 5
             new_role = role if role is not None else row["role"]
             new_max = int(max_slots) if max_slots is not None else int(row["max_slots"])
+            new_caps = json.dumps(capabilities) if capabilities is not None else row["capabilities_json"]
+            new_acct = account_tag if account_tag is not None else (row["account_tag"] or "default")
+            new_vslots = int(video_slots) if video_slots is not None else int(row["video_slots"] if row["video_slots"] is not None else 1)
+            new_rslots = int(render_slots) if render_slots is not None else int(row["render_slots"] if row["render_slots"] is not None else 1)
+            new_env = execution_env if execution_env is not None else (row["execution_env"] or "cloud")
             role_changed = 1 if new_role != row["role"] else int(row["role_changed_unread"])
             if new_role == "coordinator" and row["role"] != "coordinator":
                 conn.execute(
@@ -1094,10 +1431,25 @@ class SwarmDB:
                 """
                 UPDATE nodes
                 SET model_name=?, verifier_score=?, role=?, tier=?, max_slots=?,
-                    role_changed_unread=?, last_seen=?
+                    capabilities_json=?, account_tag=?, video_slots=?, render_slots=?,
+                    execution_env=?, role_changed_unread=?, last_seen=?
                 WHERE id=?
                 """,
-                (new_model, new_score, new_role, new_tier, new_max, role_changed, now, node_id),
+                (
+                    new_model,
+                    new_score,
+                    new_role,
+                    new_tier,
+                    new_max,
+                    new_caps,
+                    new_acct,
+                    new_vslots,
+                    new_rslots,
+                    new_env,
+                    role_changed,
+                    now,
+                    node_id,
+                ),
             )
             if new_role != row["role"]:
                 self._insert_message(
@@ -1107,6 +1459,107 @@ class SwarmDB:
                     kind="handoff",
                     content=f"Role updated: @{node_id} changed from {row['role']} to {new_role}.",
                 )
+            updated = conn.execute("SELECT * FROM nodes WHERE id=?", (node_id,)).fetchone()
+            return self._row_to_node(conn, updated)
+
+    def set_video_cooldown(
+        self,
+        node_id: str,
+        reason: str = "video_rate_limit",
+        cooldown_minutes: int = 60,
+        clear: bool = False,
+    ) -> dict[str, Any]:
+        """Pause ONLY generative video_gen for this node's account_tag until cooldown expires.
+
+        Coding tasks and render_slots remain active so the node stays productive (PDF v3 Page 4 & 6).
+        """
+        now_dt = utc_now()
+        now = now_dt.isoformat()
+        with self.transaction() as conn:
+            row = conn.execute("SELECT * FROM nodes WHERE id=?", (node_id,)).fetchone()
+            if not row:
+                raise ValueError(f"Node '{node_id}' not found.")
+            acct = row["account_tag"] or "default"
+            until_iso = None if (clear or cooldown_minutes <= 0) else (now_dt + timedelta(minutes=cooldown_minutes)).isoformat()
+            if row["provider"] == "muse":
+                conn.execute(
+                    "UPDATE nodes SET video_quota_until=?, last_error=?, last_seen=? WHERE provider='muse' AND account_tag=?",
+                    (until_iso, None if clear else reason, now, acct),
+                )
+            else:
+                conn.execute(
+                    "UPDATE nodes SET video_quota_until=?, last_error=?, last_seen=? WHERE id=?",
+                    (until_iso, None if clear else reason, now, node_id),
+                )
+            released_ids: list[str] = []
+            if until_iso is not None:
+                # Release ONLY generative video tasks that have not yet registered an unknown in-flight take
+                held = conn.execute(
+                    "SELECT id, cinema_meta_json FROM tasks WHERE assigned_to=? AND status IN ('assigned', 'in_progress') AND kind IN ('video_shot', 'video_edit')",
+                    (node_id,),
+                ).fetchall()
+                for hr in held:
+                    meta: dict[str, Any] = {}
+                    if hr["cinema_meta_json"]:
+                        try:
+                            parsed = json.loads(hr["cinema_meta_json"])
+                            if isinstance(parsed, dict):
+                                meta = parsed
+                        except (ValueError, TypeError):
+                            meta = {}
+                    engine = str(meta.get("engine") or "muse_cinema").lower()
+                    if engine == "muse_cinema" and not meta.get("take_attempt_id"):
+                        conn.execute(
+                            "UPDATE tasks SET status='pending', assigned_to=NULL, lease_expires_at=NULL, updated_at=? WHERE id=?",
+                            (now, hr["id"]),
+                        )
+                        released_ids.append(hr["id"])
+            self._insert_message(
+                conn,
+                sender_id="hub",
+                recipient_id=None,
+                kind="system",
+                content=(
+                    f"Node @{node_id} (account '{acct}') video_gen cooldown cleared."
+                    if until_iso is None
+                    else f"Node @{node_id} (account '{acct}') paused video_gen until {until_iso} ({reason}); coding & render slots remain active."
+                ),
+            )
+            updated = conn.execute("SELECT * FROM nodes WHERE id=?", (node_id,)).fetchone()
+            return {
+                "node": self._row_to_node(conn, updated).model_dump(),
+                "account_tag": acct,
+                "video_quota_until": until_iso,
+                "released_video_tasks": released_ids,
+            }
+
+    def record_node_probe(self, node_id: str, probe: dict[str, Any]) -> NodeRecord:
+        """Store verified capability probe report and merge verified capabilities into node."""
+        now = iso_now()
+        with self.transaction() as conn:
+            row = conn.execute("SELECT * FROM nodes WHERE id=?", (node_id,)).fetchone()
+            if not row:
+                raise ValueError(f"Node '{node_id}' not found.")
+            caps = list(json.loads(row["capabilities_json"] or "[]"))
+            cap_set = {c.strip().lower() for c in caps if c.strip()}
+            if probe.get("ffmpeg_ok") and probe.get("mp4_transfer_ok"):
+                for auto_cap in ("ffmpeg_code", "render"):
+                    if auto_cap not in cap_set:
+                        caps.append(auto_cap)
+                        cap_set.add(auto_cap)
+            if probe.get("persian_font_ok") and "persian_font" not in cap_set:
+                caps.append("persian_font")
+                cap_set.add("persian_font")
+            for extra in probe.get("add_capabilities") or []:
+                ex = str(extra).strip()
+                if ex and ex.lower() not in cap_set:
+                    caps.append(ex)
+                    cap_set.add(ex.lower())
+            report = {**probe, "probed_at": now}
+            conn.execute(
+                "UPDATE nodes SET capabilities_json=?, probe_report_json=?, last_seen=? WHERE id=?",
+                (json.dumps(caps), json.dumps(report), now, node_id),
+            )
             updated = conn.execute("SELECT * FROM nodes WHERE id=?", (node_id,)).fetchone()
             return self._row_to_node(conn, updated)
 
@@ -1282,40 +1735,86 @@ class SwarmDB:
 
     # ---------- Goals ----------
 
-    def create_goal(self, title: str, description: str, repo_url: str | None = None) -> GoalRecord:
+    def create_goal(
+        self,
+        title: str,
+        description: str,
+        repo_url: str | None = None,
+        domain: GoalDomain = "code",
+        owner_id: str = "admin",
+        cinema_project_id: str | None = None,
+    ) -> GoalRecord:
         gid = short_id("goal")
         now = iso_now()
         with self.transaction() as conn:
             conn.execute(
                 """
-                INSERT INTO goals(id, title, description, repo_url, status, current_wave, created_at, updated_at)
-                VALUES (?, ?, ?, ?, 'active', 0, ?, ?)
+                INSERT INTO goals(
+                    id, title, description, repo_url, domain, owner_id, cinema_project_id,
+                    status, current_wave, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'active', 0, ?, ?)
                 """,
-                (gid, title, description, repo_url, now, now),
+                (gid, title, description, repo_url, domain, owner_id, cinema_project_id, now, now),
             )
+            prefix = "Cinema goal" if domain == "cinema" else "New goal"
             self._insert_message(
                 conn,
-                sender_id="user",
+                sender_id="user" if owner_id == "admin" else owner_id,
                 recipient_id=None,
                 kind="system",
-                content=f"@coordinator New goal created ({gid}): {title}",
+                content=f"@coordinator {prefix} created ({gid}): {title}",
             )
             row = conn.execute("SELECT * FROM goals WHERE id=?", (gid,)).fetchone()
             return self._row_to_goal(row)
 
-    def list_goals(self) -> list[GoalRecord]:
+    def list_goals(self, domain: GoalDomain | None = None) -> list[GoalRecord]:
         with self.read() as conn:
-            rows = conn.execute("SELECT * FROM goals ORDER BY created_at DESC").fetchall()
+            if domain:
+                rows = conn.execute(
+                    "SELECT * FROM goals WHERE domain=? ORDER BY created_at DESC",
+                    (domain,),
+                ).fetchall()
+            else:
+                rows = conn.execute("SELECT * FROM goals ORDER BY created_at DESC").fetchall()
             return [self._row_to_goal(r) for r in rows]
 
-    def get_active_goal(self, conn: sqlite3.Connection | None = None) -> GoalRecord | None:
+    def get_active_goal(
+        self,
+        conn: sqlite3.Connection | None = None,
+        domain: GoalDomain | None = None,
+    ) -> GoalRecord | None:
         if conn is not None:
-            row = conn.execute(
-                "SELECT * FROM goals WHERE status='active' ORDER BY created_at DESC LIMIT 1"
-            ).fetchone()
+            if domain:
+                row = conn.execute(
+                    "SELECT * FROM goals WHERE status='active' AND domain=? ORDER BY created_at DESC LIMIT 1",
+                    (domain,),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    "SELECT * FROM goals WHERE status='active' ORDER BY created_at DESC LIMIT 1"
+                ).fetchone()
             return self._row_to_goal(row) if row else None
         with self.read() as rconn:
-            return self.get_active_goal(rconn)
+            return self.get_active_goal(rconn, domain=domain)
+
+    def get_active_goals(
+        self,
+        conn: sqlite3.Connection | None = None,
+        domain: GoalDomain | None = None,
+    ) -> list[GoalRecord]:
+        if conn is not None:
+            if domain:
+                rows = conn.execute(
+                    "SELECT * FROM goals WHERE status='active' AND domain=? ORDER BY created_at DESC",
+                    (domain,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM goals WHERE status='active' ORDER BY created_at DESC"
+                ).fetchall()
+            return [self._row_to_goal(r) for r in rows]
+        with self.read() as rconn:
+            return self.get_active_goals(rconn, domain=domain)
 
     def update_goal_status(self, goal_id: str, status: str) -> GoalRecord | None:
         now = iso_now()
@@ -1373,10 +1872,14 @@ class SwarmDB:
                 "SELECT id, goal_id, wave, status, owned_paths_json, depends_on_json FROM tasks"
             ).fetchall()
             known_ids: set[str] = {r["id"] for r in existing_rows} | set(generated_ids)
+            wave_by_id: dict[str, int] = {r["id"]: int(r["wave"]) for r in existing_rows}
+            for idx, item in enumerate(items):
+                wave_by_id[generated_ids[idx]] = int(item.wave)
             dep_graph: dict[str, list[str]] = {
                 r["id"]: json.loads(r["depends_on_json"]) for r in existing_rows
             }
 
+            collab_mode = self.get_collaboration_mode(conn)
             resolved_deps_list: list[list[str]] = []
             for idx, item in enumerate(items):
                 tid = generated_ids[idx]
@@ -1387,6 +1890,14 @@ class SwarmDB:
                         raise ValueError(f"Task '{item.title}' cannot depend on itself.")
                     if target_dep not in known_ids:
                         raise ValueError(f"Unknown dependency '{dep}' in task '{item.title}'.")
+                    if (
+                        collab_mode in ("teamwork", "high_precision")
+                        and wave_by_id.get(target_dep, item.wave) > item.wave
+                    ):
+                        raise ValueError(
+                            f"Wave deadlock forbidden in {collab_mode} mode: task '{item.title}' (wave {item.wave}) "
+                            f"cannot depend on later-wave task '{target_dep}' (wave {wave_by_id[target_dep]})."
+                        )
                     if target_dep not in resolved_deps:
                         resolved_deps.append(target_dep)
                 resolved_deps_list.append(resolved_deps)
@@ -1430,7 +1941,6 @@ class SwarmDB:
                                     f"between '{item.title}' and existing task '{ex['id']}'."
                                 )
 
-            collab_mode = self.get_collaboration_mode(conn)
             min_wave = min(item.wave for item in items)
             for idx, item in enumerate(items):
                 tid = generated_ids[idx]
@@ -1441,6 +1951,7 @@ class SwarmDB:
                 )
                 req_score = item.required_verify_score if item.required_verify_score is not None else default_score
                 min_passes = item.min_verify_passes if item.min_verify_passes is not None else default_passes
+                cinema_meta_json = json.dumps(item.cinema_meta) if item.cinema_meta is not None else None
                 conn.execute(
                     """
                     INSERT INTO tasks(
@@ -1450,9 +1961,9 @@ class SwarmDB:
                         assigned_to, reviewer_id, review_lease_expires_at,
                         required_verify_score, current_verify_score, min_verify_passes, completed_verify_passes,
                         review_round, coder_reject_cycles, coordinator_interventions, resolution_mode, vote_summary_json,
-                        branch_name, result_summary, feedback, lease_expires_at,
+                        branch_name, result_summary, feedback, lease_expires_at, cinema_meta_json,
                         created_by, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, 0, ?, NULL, NULL, NULL, ?, 0, ?, 0, 1, 0, 0, 'normal', NULL, NULL, NULL, NULL, NULL, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, 0, ?, NULL, NULL, NULL, ?, 0, ?, 0, 1, 0, 0, 'normal', NULL, NULL, NULL, NULL, NULL, ?, ?, ?, ?)
                     """,
                     (
                         tid,
@@ -1473,6 +1984,7 @@ class SwarmDB:
                         item.max_retries,
                         req_score,
                         min_passes,
+                        cinema_meta_json,
                         created_by,
                         now,
                         now,
@@ -1549,6 +2061,7 @@ class SwarmDB:
         resolution_mode: str | None = None,
         tie_break_verdict: str | None = None,
         coordinator_id: str | None = None,
+        cinema_meta: dict[str, Any] | None = None,
     ) -> TaskRecord | None:
         if required_verify_score is not None and not (1 <= int(required_verify_score) <= 20):
             raise ValueError("required_verify_score must be between 1 and 20.")
@@ -1580,6 +2093,20 @@ class SwarmDB:
                 except (ValueError, TypeError):
                     vote_summary = {}
             previous_coder = vote_summary.get("previous_coder") or prev_owner
+
+            existing_cinema_meta: dict[str, Any] | None = None
+            if "cinema_meta_json" in row.keys() and row["cinema_meta_json"]:
+                try:
+                    parsed_cm = json.loads(row["cinema_meta_json"])
+                    if isinstance(parsed_cm, dict):
+                        existing_cinema_meta = parsed_cm
+                except (ValueError, TypeError):
+                    existing_cinema_meta = None
+            merged_cinema_meta = (
+                {**(existing_cinema_meta or {}), **cinema_meta}
+                if cinema_meta is not None
+                else existing_cinema_meta
+            )
 
             new_status = status if status is not None else prev_status
             if tie_break_verdict is not None:
@@ -1635,6 +2162,23 @@ class SwarmDB:
                     "Coder self-approval is forbidden in teamwork/high_precision mode."
                 )
 
+            # Cinema v3 direct-transition eligibility guard (PDF v3 Page 8).
+            if (
+                new_status == "done"
+                and prev_status != "done"
+                and (row["kind"] in CINEMA_TASK_KINDS or existing_cinema_meta)
+                and new_reviewer
+                and tie_break_verdict is None
+            ):
+                rev_row = conn.execute("SELECT * FROM nodes WHERE id=?", (new_reviewer,)).fetchone()
+                if rev_row:
+                    task_snap = self._row_to_task(row, conn)
+                    ok, reason = check_cinema_verifier_eligibility(
+                        task_snap, self._row_to_node(conn, rev_row)
+                    )
+                    if not ok:
+                        raise ValueError(reason)
+
             reopening_escalated = (
                 prev_status == "failed"
                 and new_status == "pending"
@@ -1676,7 +2220,7 @@ class SwarmDB:
                     assigned_to=?, reviewer_id=?, lease_expires_at=?, review_lease_expires_at=?,
                     acceptance_criteria=?, required_verify_score=?, min_verify_passes=?,
                     resolution_mode=?, current_verify_score=?, completed_verify_passes=?,
-                    attempt_count=?, vote_summary_json=?, updated_at=?
+                    attempt_count=?, vote_summary_json=?, cinema_meta_json=?, updated_at=?
                 WHERE id=?
                 """,
                 (
@@ -1696,6 +2240,7 @@ class SwarmDB:
                     new_completed_passes,
                     new_attempt_count,
                     json.dumps(vote_summary) if vote_summary else None,
+                    json.dumps(merged_cinema_meta) if merged_cinema_meta is not None else None,
                     now,
                     task_id,
                 ),
@@ -1811,6 +2356,426 @@ class SwarmDB:
         with self.read() as rconn:
             return self.get_swarm_sizing(rconn)
 
+    def _submit_cinema_task_verification(
+        self,
+        conn: sqlite3.Connection,
+        row: sqlite3.Row,
+        verifier_row: sqlite3.Row,
+        req: TaskVerifyRequest,
+        now: str,
+    ) -> dict[str, Any]:
+        """Cinema Studio v3 verification: version lock, 5-axis rubric, independent dual budgets."""
+        task_id = row["id"]
+        task_before = self._row_to_task(row, conn)
+        verifier_node = self._row_to_node(conn, verifier_row)
+        meta = dict(task_before.cinema_meta or {})
+
+        # 1. Strict Cinema verifier eligibility (Standard independent Muse, Pro Gemini, Ultra independent Gemini, generative video_review)
+        ok, elig_reason = check_cinema_verifier_eligibility(task_before, verifier_node)
+        if not ok:
+            raise ValueError(elig_reason)
+
+        # 2. Asset version & take attempt lock (PDF v3 Page 5 & 9 Acceptance Test #6)
+        current_ver = int(meta.get("asset_version") or 0)
+        if req.asset_version is not None and current_ver > 0 and int(req.asset_version) != current_ver:
+            raise ValueError(
+                f"Stale verification rejected: verdict targets asset_version={req.asset_version}, "
+                f"but current asset_version is {current_ver}."
+            )
+        if (
+            req.take_attempt_id is not None
+            and meta.get("take_attempt_id")
+            and req.take_attempt_id != meta.get("take_attempt_id")
+        ):
+            raise ValueError(
+                f"Stale verification rejected: take_attempt_id '{req.take_attempt_id}' "
+                f"does not match current '{meta.get('take_attempt_id')}'."
+            )
+
+        # 3. 5-axis rubric evaluation with N/A denominator normalization (code weighted vote NEVER overrides film quality!)
+        rubric_eval = evaluate_cinema_rubric(
+            rubric_scores=req.rubric_scores,
+            technical_ok=req.technical_ok,
+            critical_defect=req.critical_defect,
+            verdict=req.verdict,
+        )
+
+        review_round = int(row["review_round"])
+        verifier_score = int(verifier_row["verifier_score"]) if verifier_row["verifier_score"] is not None else 5
+        effective_verdict = "approve" if rubric_eval["approved"] else "reject"
+        if rubric_eval["approved"] and req.verdict == "approve_with_nits":
+            effective_verdict = "approve_with_nits"
+        severity = req.severity or (
+            "blocker" if not rubric_eval["approved"] else ("nit" if effective_verdict == "approve_with_nits" else "none")
+        )
+        existing = conn.execute(
+            "SELECT * FROM task_verifications WHERE task_id=? AND review_round=? AND verifier_id=?",
+            (task_id, review_round, req.verifier_id),
+        ).fetchone()
+        if existing:
+            verif_id = existing["id"]
+            conn.execute(
+                """
+                UPDATE task_verifications
+                SET verifier_score=?, verdict=?, severity=?, checklist_json=?, notes=?,
+                    tests_passed=?, syntax_ok=?, asset_version=?, take_attempt_id=?,
+                    quality_score=?, rubric_scores_json=?, technical_ok=?, critical_defect=?,
+                    fix_recipe_json=?, lease_expires_at=NULL, updated_at=?
+                WHERE id=?
+                """,
+                (
+                    verifier_score,
+                    effective_verdict,
+                    severity,
+                    json.dumps(req.checklist or {}),
+                    req.notes,
+                    1 if req.technical_ok is not False else 0,
+                    1 if req.technical_ok is not False else 0,
+                    current_ver or req.asset_version,
+                    meta.get("take_attempt_id") or req.take_attempt_id,
+                    rubric_eval["quality_score"],
+                    json.dumps(rubric_eval["active_axes"]) if rubric_eval["active_axes"] else None,
+                    None if req.technical_ok is None else (1 if req.technical_ok else 0),
+                    1 if req.critical_defect else 0,
+                    json.dumps(req.fix_recipe) if req.fix_recipe else None,
+                    now,
+                    verif_id,
+                ),
+            )
+        else:
+            verif_id = short_id("verif")
+            conn.execute(
+                """
+                INSERT INTO task_verifications(
+                    id, task_id, review_round, verifier_id, verifier_score, verdict,
+                    severity, checklist_json, notes, tests_passed, syntax_ok,
+                    asset_version, take_attempt_id, quality_score, rubric_scores_json,
+                    technical_ok, critical_defect, fix_recipe_json, lease_expires_at,
+                    created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)
+                """,
+                (
+                    verif_id,
+                    task_id,
+                    review_round,
+                    req.verifier_id,
+                    verifier_score,
+                    effective_verdict,
+                    severity,
+                    json.dumps(req.checklist or {}),
+                    req.notes,
+                    1 if req.technical_ok is not False else 0,
+                    1 if req.technical_ok is not False else 0,
+                    current_ver or req.asset_version,
+                    meta.get("take_attempt_id") or req.take_attempt_id,
+                    rubric_eval["quality_score"],
+                    json.dumps(rubric_eval["active_axes"]) if rubric_eval["active_axes"] else None,
+                    None if req.technical_ok is None else (1 if req.technical_ok else 0),
+                    1 if req.critical_defect else 0,
+                    json.dumps(req.fix_recipe) if req.fix_recipe else None,
+                    now,
+                    now,
+                ),
+            )
+        self._mark_agent_deliveries_acked(conn, req.verifier_id)
+
+        shot_id = meta.get("shot_id")
+        project_id = meta.get("project_id")
+        revision_id = meta.get("revision_id")
+        engine = str(meta.get("engine") or "muse_cinema").lower()
+        tier = str(meta.get("quality_tier") or "pro").lower()
+        policy = CINEMA_TIER_POLICIES.get(tier, CINEMA_TIER_POLICIES["pro"])
+        prev_owner = row["assigned_to"] or meta.get("author_node_id")
+        meta["last_score"] = rubric_eval["quality_score"]
+        meta["last_rubric"] = rubric_eval["active_axes"]
+        meta["reviewer_node_id"] = req.verifier_id
+
+        wake_targets: list[str] = []
+        outcome = "done"
+
+        if rubric_eval["approved"]:
+            # Hybrid two-stage review: if code layer was just approved, advance to composite/final review or done
+            meta["phase"] = "done"
+            meta["waiting_reason"] = None
+            meta["take_attempt_status"] = "completed"
+            conn.execute(
+                """
+                UPDATE tasks
+                SET status='done', current_verify_score=?, completed_verify_passes=completed_verify_passes + 1,
+                    reviewer_id=?, lease_expires_at=NULL, review_lease_expires_at=NULL,
+                    cinema_meta_json=?, updated_at=?
+                WHERE id=?
+                """,
+                (verifier_score, req.verifier_id, json.dumps(meta), now, task_id),
+            )
+            conn.execute(
+                "DELETE FROM task_verifications WHERE task_id=? AND review_round=? AND verdict='leased'",
+                (task_id, review_round),
+            )
+            if prev_owner:
+                conn.execute("UPDATE nodes SET tasks_completed = tasks_completed + 1 WHERE id=?", (prev_owner,))
+            if shot_id:
+                conn.execute(
+                    """
+                    UPDATE cinema_shots
+                    SET phase='done', reviewer_node_id=?, last_score=?, last_rubric_json=?,
+                        waiting_reason=NULL, updated_at=?
+                    WHERE id=?
+                    """,
+                    (
+                        req.verifier_id,
+                        rubric_eval["quality_score"],
+                        json.dumps(rubric_eval["active_axes"]) if rubric_eval["active_axes"] else None,
+                        now,
+                        shot_id,
+                    ),
+                )
+            # If assembly or final cut was approved (and project not cancelled), finalize revision + project!
+            if project_id:
+                proj_row = conn.execute("SELECT status FROM cinema_projects WHERE id=?", (project_id,)).fetchone()
+                if proj_row and proj_row["status"] != "cancelled":
+                    is_final = row["kind"] == "video_assembly" or bool(meta.get("is_final_cut"))
+                    if is_final and meta.get("asset_id"):
+                        final_aid = meta["asset_id"]
+                        conn.execute(
+                            "UPDATE cinema_projects SET status='done', waiting_reason=NULL, final_asset_id=?, updated_at=? WHERE id=?",
+                            (final_aid, now, project_id),
+                        )
+                        if revision_id:
+                            conn.execute(
+                                "UPDATE cinema_revisions SET status='done', final_asset_id=?, updated_at=? WHERE id=?",
+                                (final_aid, now, revision_id),
+                            )
+                        conn.execute(
+                            "UPDATE goals SET status='completed', updated_at=? WHERE id=?",
+                            (now, row["goal_id"]),
+                        )
+            self._advance_goal_wave_if_ready(conn, row["goal_id"])
+            self._insert_message(
+                conn,
+                sender_id=req.verifier_id,
+                recipient_id=None,
+                kind="handoff",
+                content=(
+                    f"@coordinator Cinema task {task_id} ({row['title']}) approved "
+                    f"(v{current_ver}, Q={rubric_eval['quality_score'] or 'pass'})."
+                ),
+            )
+            wake_targets = ["coordinator", "coder"]
+        else:
+            # Rejected: archive rejected take for comparison, enforce independent dual budgets
+            rejected_history = list(meta.get("rejected_history") or [])
+            rejected_history.append(
+                {
+                    "asset_id": meta.get("asset_id"),
+                    "asset_version": current_ver,
+                    "take_attempt_id": meta.get("take_attempt_id"),
+                    "review_round": review_round,
+                    "verifier_id": req.verifier_id,
+                    "quality_score": rubric_eval["quality_score"],
+                    "rubric": rubric_eval["active_axes"],
+                    "reasons": rubric_eval["reasons"],
+                    "notes": req.notes,
+                    "fix_recipe": req.fix_recipe,
+                    "at": now,
+                }
+            )
+            meta["rejected_history"] = rejected_history
+            meta["last_fix_recipe"] = req.fix_recipe
+
+            fix_recipe = dict(req.fix_recipe or {})
+            is_code_task = (
+                row["kind"] in ("video_code", "video_render")
+                or engine == "motion_code"
+                or str(meta.get("review_stage") or "").lower() == "code_layer"
+            )
+            repair_tier = str(
+                fix_recipe.get("repair_tier") or ("code_fix" if is_code_task else "reshoot")
+            ).lower()
+            max_code_fixes = int(meta.get("max_code_fixes") or policy["max_code_fixes"])
+            max_gen_takes = int(meta.get("max_generative_takes") or CINEMA_MAX_GENERATIVE_TAKES)
+            code_fix_count = int(meta.get("code_fix_count") or 0)
+            gen_take_count = int(meta.get("gen_take_count") or (1 if not is_code_task else 0))
+            local_edit_count = int(meta.get("local_edit_count") or 0)
+
+            needs_review_reason: str | None = None
+            next_phase = "authoring" if is_code_task else "planning"
+            next_kind = row["kind"]
+            next_req_caps: list[str] | None = None
+
+            if req.replay_only:
+                # Re-transfer / replay of identical file NEVER increments fix or generative counters
+                next_phase = "waiting_for_renderer" if is_code_task else "rendering"
+                outcome = "replay"
+            elif repair_tier == "code_fix" or is_code_task:
+                if code_fix_count >= max_code_fixes:
+                    needs_review_reason = f"code_fix_budget_exhausted:{code_fix_count}/{max_code_fixes}"
+                else:
+                    code_fix_count += 1
+                    meta["code_fix_count"] = code_fix_count
+                    next_kind = "video_code"
+                    next_phase = "authoring"
+                    next_req_caps = ["ffmpeg_code"] if tier == "standard" else []
+                    outcome = "retry_code_fix"
+            elif repair_tier == "local_edit":
+                if local_edit_count >= 3:
+                    needs_review_reason = f"local_edit_budget_exhausted:{local_edit_count}/3"
+                else:
+                    local_edit_count += 1
+                    meta["local_edit_count"] = local_edit_count
+                    meta["engine"] = "ffmpeg_master"
+                    next_kind = "video_render"
+                    next_phase = "waiting_for_renderer"
+                    next_req_caps = ["ffmpeg_code"]
+                    outcome = "retry_local_edit"
+            elif repair_tier == "engine_pivot" and str(fix_recipe.get("new_engine") or "").lower() == "motion_code":
+                meta["engine"] = "motion_code"
+                next_kind = "video_code"
+                next_phase = "authoring"
+                next_req_caps = ["ffmpeg_code"] if tier == "standard" else []
+                outcome = "retry_engine_pivot"
+            else:
+                # Generative retry (anchor_continue, reshoot, hybrid plate pivot)
+                if gen_take_count >= max_gen_takes:
+                    needs_review_reason = f"generative_take_budget_exhausted:{gen_take_count}/{max_gen_takes}"
+                else:
+                    if repair_tier == "engine_pivot" and fix_recipe.get("new_engine"):
+                        meta["engine"] = str(fix_recipe["new_engine"]).lower()
+                    meta["take_attempt_id"] = None
+                    meta["take_attempt_status"] = None
+                    next_phase = "rendering"
+                    outcome = f"retry_{repair_tier}"
+
+            feedback_text = req.notes or "; ".join(rubric_eval["reasons"]) or "Cinema review rejected."
+
+            if needs_review_reason:
+                # Deterministic stop -> needs_review (NEVER auto-upgrade tier or auto-publish!)
+                outcome = "needs_review"
+                meta["phase"] = "needs_review"
+                meta["waiting_reason"] = needs_review_reason
+                conn.execute(
+                    """
+                    UPDATE tasks
+                    SET status='failed', assigned_to=NULL, reviewer_id=NULL,
+                        lease_expires_at=NULL, review_lease_expires_at=NULL,
+                        attempt_count=max_retries, feedback=?, cinema_meta_json=?, updated_at=?
+                    WHERE id=?
+                    """,
+                    (f"[needs_review:{needs_review_reason}] {feedback_text}", json.dumps(meta), now, task_id),
+                )
+                if shot_id:
+                    conn.execute(
+                        """
+                        UPDATE cinema_shots
+                        SET phase='needs_review', waiting_reason=?, code_fix_count=?, gen_take_count=?,
+                            last_score=?, last_rubric_json=?, last_fix_recipe_json=?,
+                            rejected_history_json=?, updated_at=?
+                        WHERE id=?
+                        """,
+                        (
+                            needs_review_reason,
+                            code_fix_count,
+                            gen_take_count,
+                            rubric_eval["quality_score"],
+                            json.dumps(rubric_eval["active_axes"]) if rubric_eval["active_axes"] else None,
+                            json.dumps(fix_recipe) if fix_recipe else None,
+                            json.dumps(rejected_history),
+                            now,
+                            shot_id,
+                        ),
+                    )
+                if project_id:
+                    conn.execute(
+                        "UPDATE cinema_projects SET status='needs_review', waiting_reason=?, updated_at=? WHERE id=? AND status!='cancelled'",
+                        (needs_review_reason, now, project_id),
+                    )
+                self._insert_message(
+                    conn,
+                    sender_id=req.verifier_id,
+                    recipient_id=None,
+                    kind="feedback",
+                    content=f"@coordinator Cinema task {task_id} ({row['title']}) stopped at needs_review ({needs_review_reason}). Best rejected take kept for comparison.",
+                )
+                wake_targets = ["coordinator"]
+            else:
+                meta["phase"] = next_phase
+                meta["waiting_reason"] = None
+                req_caps_json = (
+                    json.dumps(next_req_caps)
+                    if next_req_caps is not None
+                    else row["required_capabilities_json"]
+                )
+                conn.execute(
+                    """
+                    UPDATE tasks
+                    SET kind=?, status='pending', assigned_to=NULL, reviewer_id=NULL,
+                        lease_expires_at=NULL, review_lease_expires_at=NULL,
+                        current_verify_score=0, completed_verify_passes=0,
+                        review_round=?, coder_reject_cycles=coder_reject_cycles + 1,
+                        attempt_count=0, required_capabilities_json=?, feedback=?,
+                        cinema_meta_json=?, updated_at=?
+                    WHERE id=?
+                    """,
+                    (next_kind, review_round + 1, req_caps_json, feedback_text, json.dumps(meta), now, task_id),
+                )
+                if shot_id:
+                    conn.execute(
+                        """
+                        UPDATE cinema_shots
+                        SET engine=?, phase=?, waiting_reason=NULL, code_fix_count=?, gen_take_count=?,
+                            take_attempt_id=?, last_score=?, last_rubric_json=?, last_fix_recipe_json=?,
+                            rejected_history_json=?, updated_at=?
+                        WHERE id=?
+                        """,
+                        (
+                            meta.get("engine", engine),
+                            next_phase,
+                            code_fix_count,
+                            gen_take_count,
+                            meta.get("take_attempt_id"),
+                            rubric_eval["quality_score"],
+                            json.dumps(rubric_eval["active_axes"]) if rubric_eval["active_axes"] else None,
+                            json.dumps(fix_recipe) if fix_recipe else None,
+                            json.dumps(rejected_history),
+                            now,
+                            shot_id,
+                        ),
+                    )
+                self._insert_message(
+                    conn,
+                    sender_id=req.verifier_id,
+                    recipient_id=prev_owner,
+                    kind="feedback",
+                    content=(
+                        f"Cinema task {task_id} ({row['title']}) rejected (v{current_ver}, Q={rubric_eval['quality_score']}); "
+                        f"routed to {outcome} (code_fix={code_fix_count}/{max_code_fixes}, takes={gen_take_count}/{max_gen_takes})."
+                    ),
+                )
+                wake_targets = ["coder", "coordinator"]
+
+        for actor in {a for a in (prev_owner, req.verifier_id) if a}:
+            if self._count_active_slots(conn, actor) == 0:
+                conn.execute(
+                    "UPDATE nodes SET status='sleeping', last_seen=? WHERE id=? AND status='working'",
+                    (now, actor),
+                )
+
+        updated_row = conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
+        verif_row = conn.execute("SELECT * FROM task_verifications WHERE id=?", (verif_id,)).fetchone()
+        return {
+            "task": self._row_to_task(updated_row, conn),
+            "verification": self._row_to_verification(verif_row),
+            "evaluation": {
+                "ready": True,
+                "outcome": outcome,
+                "cinema_rubric": rubric_eval,
+                "code_fix_count": int(meta.get("code_fix_count") or 0),
+                "gen_take_count": int(meta.get("gen_take_count") or 0),
+                "asset_version": current_ver,
+            },
+            "wake_targets": wake_targets,
+        }
+
     def submit_task_verification(
         self, task_id: str, req: TaskVerifyRequest
     ) -> dict[str, Any]:
@@ -1830,6 +2795,11 @@ class SwarmDB:
             ).fetchone()
             if not verifier_row:
                 raise ValueError(f"Verifier '{req.verifier_id}' is not registered.")
+
+            # Route Cinema tasks to the dedicated Cinema Studio v3 verification engine
+            if row["kind"] in CINEMA_TASK_KINDS or ("cinema_meta_json" in row.keys() and row["cinema_meta_json"]):
+                return self._submit_cinema_task_verification(conn, row, verifier_row, req, now)
+
             mode = self.get_collaboration_mode(conn)
             prev_owner = row["assigned_to"]
             if (
@@ -2523,6 +3493,10 @@ class SwarmDB:
             bundles_total_row = conn.execute("SELECT COUNT(*) AS cnt FROM bundles").fetchone()
             bundles_ok_row = conn.execute("SELECT COUNT(*) AS cnt FROM bundles WHERE syntax_ok=1").fetchone()
             ctx_row = conn.execute("SELECT COUNT(*) AS cnt FROM context_entries").fetchone()
+            cinema_proj_row = conn.execute("SELECT COUNT(*) AS cnt FROM cinema_projects").fetchone()
+            cinema_wait_row = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM cinema_shots WHERE phase='waiting_for_renderer' OR waiting_reason='waiting_for_renderer'"
+            ).fetchone()
             policy = self.get_routing_policy(conn)
             sizing = self.get_swarm_sizing(conn)
 
@@ -2558,6 +3532,8 @@ class SwarmDB:
                 collaboration_mode=sizing.collaboration_mode,
                 online_verifier_pool_score=sizing.online_verifier_pool_score,
                 pending_verify_demand=sizing.pending_verify_demand,
+                cinema_projects_total=int(cinema_proj_row["cnt"]) if cinema_proj_row else 0,
+                cinema_shots_waiting_renderer=int(cinema_wait_row["cnt"]) if cinema_wait_row else 0,
             )
 
     # ---------- Messages & Board ----------
