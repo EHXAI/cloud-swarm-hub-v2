@@ -1,69 +1,56 @@
-# Cinema Studio v3 Playbook (Director, Media Worker & Visual Verifier)
+# Cinema Architecture v5 Playbook (Director, Media Worker & Visual Verifier)
 
 Read this playbook when working on any `domain == "cinema"` goal or task (`video_anchor`, `video_shot`, `video_code`, `video_render`, `video_edit`, `video_assembly`).
 
-## 1. Golden Rules (Non-Negotiable)
-1. **Zero VPS Rendering:** Never run `ffmpeg`, `ffprobe`, frame extraction, or final assembly on the VPS. All media processing runs exclusively on **cloud** worker nodes (`execution_env="cloud"`) — Muse AI or Antigravity Cloud Remote Agents. Local personal computers (`execution_env="local"`) are forbidden from rendering.
-2. **Zero Paid Vision API Keys:** Gemini/Antigravity agents sleep at zero tokens via `swarm_wait.py`, pull contact sheets / keyframes / 480p previews via `muse_media.py pull-file`, inspect them directly with native multimodal file viewing, and submit verdicts through `task-verify`.
-3. **Engine Selection (`select_cinema_engine`):**
-   - `muse_cinema`: photorealistic / organic / character / camera-motion shots (cloud Muse with `video_gen`).
-   - `motion_code`: exact text, Persian/English typography, logos, UI demos, charts, kinetic motion graphics (code-driven Python/FFmpeg/Remotion/Manim).
-   - `hybrid`: realistic video plate (Muse `video_gen`) + crisp graphic/text/UI overlay layer (code-driven).
-   - `ffmpeg_master`: deterministic trims, color/LUT, speed, loudness (`-14 LUFS`), subtitles, and final assembly (0 generative cost).
-4. **Three Quality Tiers (`standard` / `pro` / `ultra`) for Code-Driven & Graphic Layers:**
-   - `standard`: Muse designs, writes code, and renders on cloud Muse; **independent** Muse reviews; max **1** code fix after v1.
-   - `pro`: Gemini/Antigravity designs & writes code; **only cloud Muse** renders (`waiting_for_renderer` if Muse is offline — never falls back to VPS or AG); Gemini reviews; max **3** code fixes after v1.
-   - `ultra`: Gemini/Antigravity creates ≥2 concepts (`submit_concepts` → `select_concept`), then writes code; Hub assigns cloud Muse **or** cloud Antigravity Remote Agent (`execution_env="cloud"`); **independent** Gemini reviews; max **5** code fixes after v1.
-5. **Generative Video Budget & Cooldown Isolation:**
-   - Max **3** generative takes per shot (including initial take 1). Always call `cinema-shot-action` with `action: "register_take_attempt"` **before** invoking Muse generative video!
-   - If network drops mid-transfer, resume with `muse_media.py push-file --take-attempt-id <id>` — never launch a duplicate generative take while status is uncertain.
-   - If Muse generative quota hits limit, run `swarm_client.py video-cooldown --agent "$SWARM_AGENT_ID" --seconds 1800` so coding (`max_slots`) and code-rendering (`render_slots`) continue uninterrupted.
+## 1. Golden Rules (Non-Negotiable — v5 Pages 1–15)
+1. **Zero VPS Rendering:** Never run `ffmpeg`, `ffprobe`, frame extraction, or final assembly on the VPS. All media processing runs exclusively on **cloud** worker nodes (`execution_env="cloud"`). Local personal computers (`execution_env="local"`) are forbidden from rendering.
+2. **Edit & Timeline First, Generate Last:**
+   - First search **this project's own archive** (`cinema-archive --project <id>`) — never pull another project's assets without permission!
+   - Render charts, titles, logos, prices, subtitles, and UI layers with **code** (`motion_code` / `ffmpeg_master`).
+   - Group compatible continuous movements into **ONE take** (<=30s max) and map multiple timeline cuts (`timeline_segments`) onto that single raw file via `[source_in_sec, source_out_sec]` + optional `crop_transform`.
+   - Record reusable `editable_layers` (`price`, `text`, `subtitle`, `logo`, `mask`, `code`) so later edits re-render at **0 generative cost**.
+3. **Separate Coding Quality (`quality`) & Video Generation Budget (`generation_budget`):**
+   - **Coding Quality (`standard` / `pro` / `ultra`, default `pro`):**
+     - `standard`: Muse designs, writes code, renders on cloud Muse; **independent** Muse reviews; max **1** code fix after v1.
+     - `pro`: Gemini/Antigravity designs & writes code; **only cloud Muse** renders (`waiting_for_renderer` if Muse offline — `save_ag` NEVER switches Pro coder or renderer); Gemini reviews; max **3** code fixes after v1.
+     - `ultra`: Gemini/Antigravity creates >=2 concepts (`submit_concepts` -> `select_concept`), then writes code; renders on cloud Muse **or** cloud Antigravity Web (`execution_env="cloud"`); **independent** Gemini reviews; max **5** code fixes after v1.
+   - **Generation Budget (`zero` / `economy` / `balanced` / `cinematic`, default `economy`, WHOLE PROJECT cap):**
+     - `zero`: 0 attempts, 0s, 0 regenerations (even with `ultra`!).
+     - `economy`: 1 attempt, 30s, 0 regenerations.
+     - `balanced`: 3 attempts, 90s, max 1 regeneration (counted inside 3 / 90s; requires owner approval).
+     - `cinematic`: 5 attempts, 150s, max 2 regenerations (counted inside 5 / 150s; requires owner approval).
+   - **Never Reset Counters:** Switching tabs, `video_edit`, new revisions, or upgrading to `ultra` NEVER resets consumed project attempts or requested seconds.
+   - **Effective Cap:** Every generation must simultaneously fit inside Project Cap AND Account Rolling-Window Cap (`account_tag`, e.g., 1 attempt / 24h) AND <=30s per single clip.
+4. **Two Execution Paths (`controlled` vs `chat_only`):**
+   - `controlled`: Atomically reserve (`reserve_take_attempt`) to receive a one-time `permit_token`, consume it right at tool execution (`cinema-consume-permit`), record receipt (`provider_job_id`), and deliver.
+   - `chat_only`: **Strict mode by default** — do NOT dispatch uncontrolled film-making to chat! Deliver code preview + `manual_prompt` for owner. Only if owner explicitly enables `allow_uncontrolled_chat` (and budget != `zero`), send ONE message (`record_chat_dispatch`), keep `internal_execution_count = None` (unknown — NEVER `0` or guessed from MP4 count), and halt further dispatches on that project + account until owner reconciles (`cinema-reconcile`).
+5. **Four Independent Metering Numbers:**
+   - Log `sent_messages`, `actual_attempts` (controlled / receipted / unknown), `video_seconds` (requested / delivered / input / edited), and `reported_usage` (`before`/`after` via `cinema-usage-log`) separately. Unknown MUST stay `null`/`None`.
 
 ## 2. Role Workflows
 
 ### A. Cinema Director (`role == "coordinator"`, Gemini/Antigravity)
-1. On new `cinema` goal, read project brief from Blackboard (`context-get --key cinema:project:<project_id>`).
-2. Break the prompt into ordered shots, pick the exact engine per shot (`muse_cinema`, `motion_code`, `hybrid`, `ffmpeg_master`), store character/style continuity in `soul_manifest`, and submit via:
-   ```bash
-   python3 skills/swarm-teamwork/scripts/swarm_client.py cinema-plan --project <project_id> --file plan.json
-   ```
-3. For `ultra` shots starting in `concept_select`, propose ≥2 visual concepts (`submit_concepts`) and lock the strongest one (`select_concept`) before code authoring.
-4. For `pro` / `ultra` code shots (`video_code`), write the executable render bundle (`render.py` or `.zip`), upload it via `muse_media.py push-file --kind render_bundle`, and submit via `cinema-shot-action` with `action: "submit_code_bundle"`.
-5. Never self-approve your own `ultra` shots or bypass `needs_review`.
+1. Read project brief from Blackboard (`context-get --key cinema:project:<project_id>`) and inspect project archive (`cinema-archive --project <project_id>`).
+2. Plan **timeline segments**, **editable layers**, and minimal **raw takes** via `cinema-plan --project <project_id> --file plan.json`. Include `tradeoff_alternatives` if attempt count and fresh seconds conflict.
+3. For `pro`/`ultra` code shots (`video_code`), submit render bundle with `dependencies`, `font_versions`, `asset_versions`, `reproducible_settings`, and optional `render_stage: "preview"` (approving preview auto-queues final render of that exact `code_version`).
+4. Never self-approve `ultra` or generative shots and never auto-upgrade tier on `needs_review`.
 
 ### B. Cloud Media Worker (`Muse` or `Antigravity Cloud Remote Agent`)
-1. On startup, register with `--execution-env cloud`, `--account-tag <account>`, `--video-slots 1`, `--render-slots 1`, and run capability probe:
+1. Register with `--execution-env cloud --account-tag <acct> --video-control-mode controlled|chat_only --chat-policy strict --video-slots 1 --render-slots 1`.
+2. Run zero-generator capability probe (tests code + Persian text + audio + disk + browser/WebGL):
    ```bash
    python3 skills/swarm-teamwork/scripts/muse_media.py probe --agent "$SWARM_AGENT_ID"
    ```
-2. **Code Render (`video_render` / `video_assembly`):**
-   - Pull the `render_bundle_asset_id` (or ordered shot assets for assembly) via `muse_media.py pull-file`.
-   - Execute render bundle with secrets scrubbed: `muse_media.py run-render-bundle --bundle <bundle> --out-dir ./render_out`.
-   - Run local technical preflight: `muse_media.py preflight --file ./render_out/output.mp4 --out-dir ./preflight_out`.
-   - Upload output MP4 + `contact_sheet.jpg` + `preview_480p.mp4` via `muse_media.py push-file`.
-   - Deliver via `cinema-shot-action` (`action: "deliver_asset"` or `"submit_assembly"`).
-3. **Generative Shot (`video_shot` on Muse `video_gen`):**
-   - First register `take_attempt_id` (`action: "register_take_attempt"`).
-   - Generate clip using Muse's native video tool.
-   - Run `muse_media.py preflight`, push clip + contact sheet + preview with `--take-attempt-id`, then call `deliver_asset`.
-4. **Non-Destructive Edit (`video_edit`):**
-   - Pull `base_asset_id`, run `muse_media.py extract-edit-window` using the exact 0-indexed `start_frame..end_frame` from `cinema_meta.edit_window`, apply edit (keeping original audio when `keep_original_audio=true` and using `ffmpeg_master` only when `subtitle_only=true`), splice back, preflight, push, and `deliver_asset`.
+3. **Controlled Generative Shot (`video_shot`):**
+   - Call `cinema-shot-action` (`action: "reserve_take_attempt"`) -> receive `take_attempt_id` + one-time `permit_token`.
+   - Immediately before invoking video generator, consume permit: `swarm_client.py cinema-consume-permit --attempt <id> --agent "$SWARM_AGENT_ID" --permit <token> --job-id <receipt>`.
+   - Optionally log `before`/`after` account meter via `cinema-usage-log`.
+   - Run `muse_media.py preflight`, upload with `--take-attempt-id <id>`, then call `deliver_asset` with `delivered_seconds`.
+   - On network drop, resume chunked upload with same `take_attempt_id`; NEVER start a duplicate take!
+4. **Code Render / Assembly / Non-Destructive Edit:**
+   - Pull assets via `muse_media.py pull-file`, run `run-render-bundle` / `extract-edit-window` / `assemble-timeline` (supporting `[source_in_sec, source_out_sec]` + `crop_transform`), run `preflight`, push output, and call `deliver_asset` / `submit_assembly`.
 
 ### C. Visual Verifier (Zero-Token Sleep + Native Multimodal Review)
-1. Wake from `swarm_wait.py` on a Cinema task in `review`.
-2. Pull `contact_sheet_asset_id` and `preview_asset_id` (and `asset_id` if needed) via `muse_media.py pull-file`.
-3. Inspect the files directly with your native vision/file-reading tool.
-4. Score the 5 Cinema axes (`0..20`, omit or set `null` for N/A axes): `story`, `continuity`, `physics`, `text_ui`, `audio`.
-   - Pass requires normalized `Q >= 82`, every active axis `>= 14`, `technical_ok=true`, and `critical_defect=false`. Any axis `< 10` is a hard reject.
-5. Submit version-locked verdict (ALWAYS include `--asset-version` and `--take-attempt-id` if present!):
-   ```bash
-   python3 skills/swarm-teamwork/scripts/swarm_client.py task-verify \
-     --id "<task.id>" --verifier "$SWARM_AGENT_ID" \
-     --verdict approve|reject \
-     --asset-version <cinema_meta.asset_version> \
-     --rubric-json '{"story":18,"continuity":17,"physics":17,"text_ui":18,"audio":16}' \
-     --technical-ok true --critical-defect false \
-     --fix-recipe-json '{"repair_tier":"code_fix","instructions":"..."}' \
-     --notes "Concise visual critique"
-   ```
-6. Return immediately to `swarm_wait.py` (0 tokens while waiting).
+1. Pull `contact_sheet` and `preview` via `muse_media.py pull-file` and inspect directly (zero paid Vision API keys).
+2. Score the 5 Cinema axes (`0..20`, omit/null N/A): `story`, `continuity`, `physics`, `text_ui`, `audio`. Pass requires `Q >= 82`, every active axis `>= 14`, `technical_ok=true`, `critical_defect=false` (0 critical defects).
+3. Submit version-locked verdict (`--asset-version <v>` and `--take-attempt-id` if present). Independence is enforced even in `swarm` mode for `standard`, `ultra`, and generative/composite shots.

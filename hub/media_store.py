@@ -10,9 +10,11 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import http.client
 import ipaddress
 import os
 import socket
+import ssl
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -177,6 +179,30 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
         )
 
 
+def _build_pinned_opener(pinned_ip: str, original_host: str) -> urllib.request.OpenerDirector:
+    """Build a urllib opener that connects directly to the verified public IP while keeping Host/SNI."""
+
+    class _PinnedHTTPConnection(http.client.HTTPConnection):
+        def connect(self) -> None:
+            self.sock = socket.create_connection((pinned_ip, self.port), self.timeout)
+
+    class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+        def connect(self) -> None:
+            raw_sock = socket.create_connection((pinned_ip, self.port), self.timeout)
+            ctx = self._context if getattr(self, "_context", None) else ssl.create_default_context()
+            self.sock = ctx.wrap_socket(raw_sock, server_hostname=original_host)
+
+    class _PinnedHTTPHandler(urllib.request.HTTPHandler):
+        def http_open(self, req):
+            return self.do_open(_PinnedHTTPConnection, req)
+
+    class _PinnedHTTPSHandler(urllib.request.HTTPSHandler):
+        def https_open(self, req):
+            return self.do_open(_PinnedHTTPSConnection, req)
+
+    return urllib.request.build_opener(_NoRedirectHandler(), _PinnedHTTPHandler(), _PinnedHTTPSHandler())
+
+
 class MediaStore:
     """Filesystem storage manager for chunked resumable media assets (zero rendering on VPS)."""
 
@@ -328,14 +354,16 @@ class MediaStore:
         opener: urllib.request.OpenerDirector | None = None,
     ) -> tuple[int, str]:
         """Download an online file strictly from a verified public IP without redirects."""
-        clean_url, _ips = validate_public_source_url(url, resolver=resolver)
+        clean_url, ips = validate_public_source_url(url, resolver=resolver)
+        parsed = urllib.parse.urlparse(clean_url)
+        original_host = (parsed.hostname or "").strip().lower()
         dest_path.parent.mkdir(parents=True, exist_ok=True)
         req = urllib.request.Request(
             clean_url,
-            headers={"User-Agent": "CloudSwarmHub-Cinema/3.0"},
+            headers={"User-Agent": "CloudSwarmHub-Cinema/5.0", "Host": parsed.netloc},
             method="GET",
         )
-        effective_opener = opener or urllib.request.build_opener(_NoRedirectHandler())
+        effective_opener = opener or _build_pinned_opener(ips[0], original_host)
         total = 0
         hasher = hashlib.sha256()
         head = b""

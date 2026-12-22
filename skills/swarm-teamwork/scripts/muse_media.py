@@ -133,54 +133,128 @@ def detect_persian_font() -> tuple[bool, str | None]:
     return (False, None)
 
 
+def detect_animation_and_browser_tools() -> tuple[bool, bool, list[str]]:
+    """Detect browser, WebGL, and animation tooling available on the cloud media node (v5 Page 9)."""
+    browser_bins = ("chromium", "chromium-browser", "google-chrome", "google-chrome-stable", "firefox")
+    browser_ok = any(bool(shutil.which(b)) for b in browser_bins)
+    tools: list[str] = []
+    if shutil.which("manim"):
+        tools.append("manim")
+    if shutil.which("npx") or shutil.which("remotion"):
+        tools.append("remotion_cli")
+    if shutil.which("playwright"):
+        tools.append("playwright")
+        browser_ok = True
+    for mod_name, label in (("PIL", "pillow"), ("cairo", "pycairo"), ("playwright", "playwright_py"), ("manim", "manim_py")):
+        try:
+            __import__(mod_name)
+            if label not in tools:
+                tools.append(label)
+            if mod_name == "playwright":
+                browser_ok = True
+        except Exception:
+            pass
+    # WebGL is available when a headless Chromium/Chrome binary is present (SwiftShader/ANGLE)
+    webgl_ok = any(bool(shutil.which(b)) for b in ("chromium", "chromium-browser", "google-chrome", "google-chrome-stable"))
+    return (browser_ok, webgl_ok, tools)
+
+
 def probe_local_capabilities() -> dict[str, Any]:
+    """Run v5 Page 9 zero-generator capability probe: code + Persian text + audio + disk + browser/WebGL."""
     ffmpeg_bin = shutil.which("ffmpeg")
     ffprobe_bin = shutil.which("ffprobe")
     ffmpeg_ok = bool(ffmpeg_bin)
     ffprobe_ok = bool(ffprobe_bin)
     persian_ok, persian_font = detect_persian_font()
+    browser_ok, webgl_ok, animation_tools = detect_animation_and_browser_tools()
+    free_disk_mb: int | None = None
+    try:
+        usage = shutil.disk_usage(tempfile.gettempdir())
+        free_disk_mb = int(usage.free // (1024 * 1024))
+    except Exception:
+        free_disk_mb = None
+
     sample_render_ms: int | None = None
     mp4_ok = False
+    audio_sample_ok = False
 
     if ffmpeg_bin:
         with tempfile.TemporaryDirectory(prefix="swarm_probe_") as td:
             out_mp4 = Path(td) / "probe.mp4"
             t0 = time.monotonic()
             try:
-                proc = subprocess.run(
-                    [
-                        ffmpeg_bin,
-                        "-y",
-                        "-f",
-                        "lavfi",
-                        "-i",
-                        "color=c=0x111827:s=640x360:d=1:r=24",
-                        "-c:v",
-                        "libx264",
-                        "-pix_fmt",
-                        "yuv420p",
-                        "-movflags",
-                        "+faststart",
-                        str(out_mp4),
-                    ],
-                    capture_output=True,
-                    text=True,
-                    timeout=20,
-                )
+                cmd = [
+                    ffmpeg_bin,
+                    "-y",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "color=c=0x111827:s=640x360:d=1:r=24",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "sine=frequency=440:duration=1",
+                    "-c:v",
+                    "libx264",
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-c:a",
+                    "aac",
+                    "-b:a",
+                    "96k",
+                    "-shortest",
+                    "-movflags",
+                    "+faststart",
+                    str(out_mp4),
+                ]
+                proc = subprocess.run(cmd, capture_output=True, text=True, timeout=20)
                 if proc.returncode == 0 and out_mp4.is_file() and out_mp4.stat().st_size > 100:
                     sample_render_ms = int((time.monotonic() - t0) * 1000)
                     mp4_ok = True
+                    audio_sample_ok = True
+                else:
+                    # Fallback video-only probe if audio encoder missing
+                    proc2 = subprocess.run(
+                        [
+                            ffmpeg_bin,
+                            "-y",
+                            "-f",
+                            "lavfi",
+                            "-i",
+                            "color=c=0x111827:s=640x360:d=1:r=24",
+                            "-c:v",
+                            "libx264",
+                            "-pix_fmt",
+                            "yuv420p",
+                            "-movflags",
+                            "+faststart",
+                            str(out_mp4),
+                        ],
+                        capture_output=True,
+                        text=True,
+                        timeout=20,
+                    )
+                    if proc2.returncode == 0 and out_mp4.is_file() and out_mp4.stat().st_size > 100:
+                        sample_render_ms = int((time.monotonic() - t0) * 1000)
+                        mp4_ok = True
             except Exception:
                 mp4_ok = False
 
     return {
         "ffmpeg_ok": ffmpeg_ok,
         "ffprobe_ok": ffprobe_ok,
+        "audio_sample_ok": audio_sample_ok,
         "mp4_transfer_ok": mp4_ok,
         "persian_font_ok": persian_ok,
+        "browser_ok": browser_ok,
+        "webgl_ok": webgl_ok,
+        "animation_tool_ok": bool(animation_tools),
+        "animation_tools": animation_tools,
+        "free_disk_mb": free_disk_mb,
         "sample_render_ms": sample_render_ms,
         "max_resolution": "1920x1080" if mp4_ok else None,
-        "notes": f"font={persian_font}" if persian_font else None,
+        "font_name": persian_font,
+        "notes": f"font={persian_font}; tools={','.join(animation_tools)}" if (persian_font or animation_tools) else None,
     }
 
 
@@ -621,22 +695,68 @@ def extract_edit_window(
 
 
 def assemble_timeline(manifest_path: Path, out_path: Path) -> dict[str, Any]:
+    """Assemble ordered timeline segments on cloud media node (NEVER VPS).
+
+    Supports one-take multi-cut manifests where multiple timeline segments point to
+    ONE shared raw clip with different `[source_in_sec, source_out_sec]` and optional
+    `crop_transform` (`w`, `h`, `x`, `y` or `zoom`), followed by `-14 LUFS` loudnorm.
+    """
     ffmpeg_bin = shutil.which("ffmpeg")
     if not ffmpeg_bin:
         return {"ok": False, "reason": "ffmpeg_unavailable"}
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    clips = manifest.get("clips") or []
+    clips = manifest.get("clips") or manifest.get("segments") or []
     if not clips:
-        raise ValueError("Assembly manifest requires a non-empty 'clips' list.")
+        raise ValueError("Assembly manifest requires a non-empty 'clips' or 'segments' list.")
     out_path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="swarm_asm_") as td:
-        concat_file = Path(td) / "concat.txt"
+        tdir = Path(td)
+        concat_file = tdir / "concat.txt"
         lines = []
-        for c in clips:
-            cpath = Path(c["path"] if isinstance(c, dict) else str(c)).resolve()
+        for idx, c in enumerate(clips):
+            if isinstance(c, dict):
+                cpath = Path(c["path"]).resolve()
+                in_sec = c.get("source_in_sec")
+                out_sec = c.get("source_out_sec")
+                crop = c.get("crop_transform")
+            else:
+                cpath = Path(str(c)).resolve()
+                in_sec = None
+                out_sec = None
+                crop = None
             if not cpath.is_file():
                 raise FileNotFoundError(f"Clip missing: {cpath}")
-            escaped = str(cpath).replace("'", "'\\''")
+
+            target_clip = cpath
+            if in_sec is not None or out_sec is not None or crop:
+                sliced = tdir / f"seg_{idx:03d}.mp4"
+                scmd = [ffmpeg_bin, "-y"]
+                if in_sec is not None:
+                    scmd.extend(["-ss", f"{float(in_sec):.6f}"])
+                if out_sec is not None:
+                    scmd.extend(["-to", f"{float(out_sec):.6f}"])
+                scmd.extend(["-i", str(cpath)])
+                if isinstance(crop, dict) and crop:
+                    if all(k in crop for k in ("w", "h", "x", "y")):
+                        vf = f"crop={crop['w']}:{crop['h']}:{crop['x']}:{crop['y']}"
+                    elif "zoom" in crop and float(crop["zoom"]) > 1.0:
+                        z = float(crop["zoom"])
+                        vf = f"crop=iw/{z:.4f}:ih/{z:.4f}:(iw-iw/{z:.4f})/2:(ih-ih/{z:.4f})/2,scale=iw*{z:.4f}:ih*{z:.4f}"
+                    else:
+                        vf = None
+                    if vf:
+                        scmd.extend(["-vf", vf])
+                scmd.extend(["-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", str(sliced)])
+                sproc = subprocess.run(scmd, capture_output=True, text=True, timeout=180)
+                if sproc.returncode != 0 or not sliced.is_file():
+                    return {
+                        "ok": False,
+                        "reason": f"segment_slice_failed:{idx}",
+                        "stderr": (sproc.stderr or "")[-2000:],
+                    }
+                target_clip = sliced
+
+            escaped = str(target_clip).replace("'", "'\\''")
             lines.append(f"file '{escaped}'")
         concat_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
 

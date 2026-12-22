@@ -26,7 +26,7 @@ if TYPE_CHECKING:
 CINEMA_MCP_TOOLS: list[dict[str, Any]] = [
     {
         "name": "video_generate",
-        "description": "Generate a new video project from a prompt. Supports duration, aspect ratio, quality tier (standard/pro/ultra), optional engine override, reference asset IDs, and idempotency_key.",
+        "description": "Generate a new video project from a prompt. Coding quality (`quality`: standard/pro/ultra) and video generator cap (`generation_budget`: zero/economy/balanced/cinematic) are separate choices; defaults are pro + economy. Only the owner can raise budget above token ceiling.",
         "inputSchema": {
             "type": "object",
             "required": ["prompt"],
@@ -36,17 +36,23 @@ CINEMA_MCP_TOOLS: list[dict[str, Any]] = [
                 "duration_sec": {"type": "number", "minimum": 2, "maximum": 600, "default": 15},
                 "aspect_ratio": {"type": "string", "default": "9:16"},
                 "fps": {"type": "integer", "minimum": 12, "maximum": 60, "default": 24},
+                "quality": {"type": "string", "enum": ["standard", "pro", "ultra"], "default": "pro"},
                 "quality_tier": {"type": "string", "enum": ["standard", "pro", "ultra"], "default": "pro"},
+                "generation_budget": {
+                    "type": "string",
+                    "enum": ["zero", "economy", "balanced", "cinematic"],
+                    "default": "economy",
+                },
+                "build_method": {"type": "string", "enum": ["muse_cinema", "motion_code", "hybrid", "ffmpeg_master"]},
                 "engine_override": {"type": "string", "enum": ["muse_cinema", "motion_code", "hybrid", "ffmpeg_master"]},
                 "reference_asset_ids": {"type": "array", "items": {"type": "string"}},
-                "max_generative_takes": {"type": "integer", "minimum": 1, "maximum": 5, "default": 3},
                 "idempotency_key": {"type": "string"},
             },
         },
     },
     {
         "name": "video_import",
-        "description": "Import a user image, audio, subtitle, or video file via upload_ticket, public source_url (SSRF-safe, no redirects), or SSH media_push.",
+        "description": "Import a user image, audio, subtitle, or video file via upload_ticket, public source_url (SSRF-safe IP-pinned, no redirects), or SSH media_push.",
         "inputSchema": {
             "type": "object",
             "required": ["filename"],
@@ -64,7 +70,7 @@ CINEMA_MCP_TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "video_edit",
-        "description": "Create a non-destructive frame-exact edit revision on an existing project or imported video, preserving original audio and locked segments.",
+        "description": "Create a non-destructive frame-exact edit revision on the same project without resetting generation budget counters. Supports zero-generative-cost layers (subtitle, price_text, overlay, color_mask).",
         "inputSchema": {
             "type": "object",
             "required": ["instruction", "start_sec", "end_sec"],
@@ -79,7 +85,14 @@ CINEMA_MCP_TOOLS: list[dict[str, Any]] = [
                 "keep_original_audio": {"type": "boolean", "default": True},
                 "locked_elements": {"type": "array", "items": {"type": "string"}},
                 "subtitle_only": {"type": "boolean", "default": False},
+                "edit_layer": {
+                    "type": "string",
+                    "enum": ["auto", "subtitle", "price_text", "overlay", "color_mask", "generative"],
+                },
+                "editable_layer_key": {"type": "string"},
+                "layer_patch": {"type": "object"},
                 "allow_expand_window": {"type": "boolean", "default": False},
+                "quality": {"type": "string", "enum": ["standard", "pro", "ultra"]},
                 "quality_tier": {"type": "string", "enum": ["standard", "pro", "ultra"]},
                 "engine_override": {"type": "string", "enum": ["muse_cinema", "motion_code", "hybrid", "ffmpeg_master"]},
                 "idempotency_key": {"type": "string"},
@@ -88,7 +101,7 @@ CINEMA_MCP_TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "video_status",
-        "description": "Inspect live phase, shot progress, tier, render environment, fix/take counters, and waiting or stop reasons for a Cinema project.",
+        "description": "Inspect control path, sent messages, receipted jobs, unknown items, video seconds breakdown, remaining project/account budget, latest usage indicator, timeline segments, and waiting reasons.",
         "inputSchema": {
             "type": "object",
             "required": ["project_id"],
@@ -145,6 +158,8 @@ MCP_TOOLS: list[dict[str, Any]] = [
                 "video_slots": {"type": "integer", "minimum": 0, "maximum": 10},
                 "render_slots": {"type": "integer", "minimum": 0, "maximum": 10},
                 "execution_env": {"type": "string", "enum": ["cloud", "local", "unknown"]},
+                "video_control_mode": {"type": "string", "enum": ["controlled", "chat_only", "none"]},
+                "chat_policy": {"type": "string", "enum": ["strict", "owner_approved_chat"]},
             },
         },
     },
@@ -366,6 +381,7 @@ def handle_mcp_request(
     cinema: CinemaService | None = None,
     scope: str = "admin",
     owner_id: str = "admin",
+    token_max_budget: str = "economy",
 ) -> tuple[dict[str, Any], bool]:
     """Process a JSON-RPC 2.0 MCP message and return (response_dict, state_changed)."""
     req_id = payload.get("id")
@@ -382,7 +398,7 @@ def handle_mcp_request(
                     "protocolVersion": "2024-11-05",
                     "serverInfo": {
                         "name": "cloud-swarm-hub",
-                        "version": "3.0.0" if cinema is not None else "2.0.0",
+                        "version": "5.0.0" if cinema is not None else "2.0.0",
                     },
                     "capabilities": {"tools": {}},
                 },
@@ -435,7 +451,10 @@ def handle_mcp_request(
             if tool_name == "video_generate":
                 req = CinemaGenerateRequest(**args)
                 res = cinema.generate_video(
-                    req, caller_owner_id=owner_id, is_admin=is_admin
+                    req,
+                    caller_owner_id=owner_id,
+                    is_admin=is_admin,
+                    token_max_budget=token_max_budget,
                 ).model_dump()
                 state_changed = True
             elif tool_name == "video_import":
@@ -638,6 +657,8 @@ def handle_mcp_request(
                 video_slots=args.get("video_slots"),
                 render_slots=args.get("render_slots"),
                 execution_env=args.get("execution_env"),
+                video_control_mode=args.get("video_control_mode"),
+                chat_policy=args.get("chat_policy"),
                 capabilities=args.get("capabilities"),
             )
             if node is None:

@@ -26,12 +26,17 @@ from hub.media_store import MediaStore
 from hub.models import (
     BoardMessageCreateRequest,
     BundleSubmissionRequest,
+    CinemaAccountBudgetRequest,
+    CinemaAttemptReconcileRequest,
     CinemaEditRequest,
     CinemaGenerateRequest,
     CinemaImportRequest,
+    CinemaPermitConsumeRequest,
     CinemaPlanRequest,
+    CinemaProjectPolicyUpdateRequest,
     CinemaShotActionRequest,
     CinemaTokenCreateRequest,
+    CinemaUsageObservationRequest,
     CollaborationModeUpdateRequest,
     ContextEntryRequest,
     DeliveryAckRequest,
@@ -313,6 +318,8 @@ def create_app(config: HubConfig | None = None) -> FastAPI:
         upload_ticket_ttl_seconds=cfg.upload_ticket_ttl_seconds,
         download_ticket_ttl_seconds=cfg.download_ticket_ttl_seconds,
         static_cinema_token=cfg.cinema_api_token,
+        default_account_window_seconds=cfg.default_account_budget_window_seconds,
+        default_account_max_attempts=cfg.default_account_max_attempts,
     )
     broker = LiveBroker()
     secret_slug = cfg.dashboard_path.strip("/")
@@ -356,10 +363,13 @@ def create_app(config: HubConfig | None = None) -> FastAPI:
             "bundles": [b.model_dump() for b in db.list_bundles(limit=30)],
             "messages": [m.model_dump() for m in db.list_messages(limit=120)],
             "context": [c.model_dump() for c in db.list_context()],
-            # Lightweight Cinema summaries only: IDs, phases, rubric scores (NEVER raw bytes or tickets).
+            # v5 Page 14: Lightweight Cinema summaries only (IDs, progress, metering — NEVER files, tickets, or permits).
             "cinema_projects": [
                 p.model_dump()
                 for p in cinema.list_projects(caller_owner_id="admin", is_admin=True)
+            ],
+            "cinema_account_budgets": [
+                b.model_dump() for b in cinema.list_account_budgets()
             ],
             "metrics": db.get_metrics(repo_configured).model_dump(),
         }
@@ -395,7 +405,7 @@ def create_app(config: HubConfig | None = None) -> FastAPI:
 
     app = FastAPI(
         title="Cloud Swarm Hub",
-        version="3.0.0",
+        version="5.0.0",
         docs_url=None if stealth_mode else "/docs",
         redoc_url=None if stealth_mode else "/redoc",
         openapi_url=None if stealth_mode else "/openapi.json",
@@ -436,7 +446,12 @@ def create_app(config: HubConfig | None = None) -> FastAPI:
         if not provided:
             return None
         if secrets.compare_digest(provided, cfg.api_token):
-            return {"scope": "admin", "owner_id": "admin", "is_admin": True}
+            return {
+                "scope": "admin",
+                "owner_id": "admin",
+                "is_admin": True,
+                "max_generation_budget": "cinematic",
+            }
         return cinema.resolve_cinema_token(provided)
 
     def resolve_cinema_auth(
@@ -668,6 +683,8 @@ def create_app(config: HubConfig | None = None) -> FastAPI:
                 video_slots=req.video_slots,
                 render_slots=req.render_slots,
                 execution_env=req.execution_env,
+                video_control_mode=req.video_control_mode,
+                chat_policy=req.chat_policy,
                 capabilities=req.capabilities,
             )
         except ValueError as exc:
@@ -1137,6 +1154,7 @@ def create_app(config: HubConfig | None = None) -> FastAPI:
                 req,
                 caller_owner_id=auth["owner_id"],
                 is_admin=auth["is_admin"],
+                token_max_budget=auth.get("max_generation_budget", "economy"),
             )
         except Exception as exc:
             raise _cinema_http_exc(exc) from exc
@@ -1146,6 +1164,124 @@ def create_app(config: HubConfig | None = None) -> FastAPI:
             targets={"coordinator"},
         )
         return project.model_dump()
+
+    # Owner-only Account Rolling-Window Budgets & Project Policy Controls (v5 Pages 4, 5, 8)
+    @app.get("/api/cinema/accounts/budgets", dependencies=[Depends(require_auth)])
+    async def cinema_list_account_budgets() -> list[dict[str, Any]]:
+        budgets = await asyncio.to_thread(cinema.list_account_budgets)
+        return [b.model_dump() for b in budgets]
+
+    @app.get("/api/cinema/accounts/{account_tag}/budget", dependencies=[Depends(require_auth)])
+    async def cinema_get_account_budget(account_tag: str) -> dict[str, Any]:
+        rec = await asyncio.to_thread(cinema.get_account_budget, account_tag)
+        return rec.model_dump()
+
+    @app.put("/api/cinema/accounts/{account_tag}/budget", dependencies=[Depends(require_auth)])
+    async def cinema_set_account_budget(
+        account_tag: str, req: CinemaAccountBudgetRequest
+    ) -> dict[str, Any]:
+        try:
+            rec = await asyncio.to_thread(cinema.set_account_budget, account_tag, req)
+        except Exception as exc:
+            raise _cinema_http_exc(exc) from exc
+        await broker.broadcast(
+            "cinema_account_budget_updated",
+            await asyncio.to_thread(build_state_snapshot),
+            targets={"coordinator", "coder"},
+        )
+        return rec.model_dump()
+
+    @app.patch("/api/cinema/projects/{project_id}/policy", dependencies=[Depends(require_auth)])
+    async def cinema_update_project_policy(
+        project_id: str, req: CinemaProjectPolicyUpdateRequest
+    ) -> dict[str, Any]:
+        try:
+            proj = await asyncio.to_thread(cinema.update_project_policy, project_id, req)
+        except Exception as exc:
+            raise _cinema_http_exc(exc) from exc
+        await broker.broadcast(
+            "cinema_project_policy_updated",
+            await asyncio.to_thread(build_state_snapshot),
+            targets={"coordinator", "coder"},
+        )
+        return proj.model_dump()
+
+    @app.get("/api/cinema/projects/{project_id}/archive")
+    async def cinema_project_archive(
+        project_id: str,
+        kind: str | None = Query(default=None),
+        auth: dict[str, Any] = Depends(resolve_cinema_auth),
+    ) -> list[dict[str, Any]]:
+        try:
+            assets = await asyncio.to_thread(
+                cinema.search_project_archive,
+                project_id,
+                kind=kind,
+                caller_owner_id=auth["owner_id"],
+                is_admin=auth["is_admin"],
+            )
+            return [a.model_dump() for a in assets]
+        except Exception as exc:
+            raise _cinema_http_exc(exc) from exc
+
+    @app.post("/api/cinema/attempts/{attempt_id}/consume-permit", dependencies=[Depends(require_auth)])
+    async def cinema_consume_permit(
+        attempt_id: str, req: CinemaPermitConsumeRequest
+    ) -> dict[str, Any]:
+        try:
+            res = await asyncio.to_thread(cinema.consume_take_permit, attempt_id, req)
+        except Exception as exc:
+            raise _cinema_http_exc(exc) from exc
+        await broker.broadcast(
+            "cinema_permit_consumed",
+            await asyncio.to_thread(build_state_snapshot),
+            targets=set(),
+        )
+        return res
+
+    @app.post("/api/cinema/attempts/{attempt_id}/reconcile", dependencies=[Depends(require_auth)])
+    async def cinema_reconcile_attempt(
+        attempt_id: str, req: CinemaAttemptReconcileRequest
+    ) -> dict[str, Any]:
+        try:
+            res = await asyncio.to_thread(cinema.reconcile_take_attempt, attempt_id, req)
+        except Exception as exc:
+            raise _cinema_http_exc(exc) from exc
+        await broker.broadcast(
+            "cinema_attempt_reconciled",
+            await asyncio.to_thread(build_state_snapshot),
+            targets={"coordinator", "coder"},
+        )
+        return res
+
+    @app.post("/api/cinema/usage-observations", dependencies=[Depends(require_auth)])
+    async def cinema_record_usage_observation(
+        req: CinemaUsageObservationRequest,
+    ) -> dict[str, Any]:
+        try:
+            obs = await asyncio.to_thread(cinema.record_usage_observation, req)
+        except Exception as exc:
+            raise _cinema_http_exc(exc) from exc
+        await broker.broadcast(
+            "cinema_usage_observed",
+            await asyncio.to_thread(build_state_snapshot),
+            targets=set(),
+        )
+        return obs.model_dump()
+
+    @app.get("/api/cinema/usage-observations", dependencies=[Depends(require_auth)])
+    async def cinema_list_usage_observations(
+        account_tag: str | None = Query(default=None),
+        project_id: str | None = Query(default=None),
+        limit: int = Query(default=50, ge=1, le=200),
+    ) -> list[dict[str, Any]]:
+        rows = await asyncio.to_thread(
+            cinema.list_usage_observations,
+            account_tag=account_tag,
+            project_id=project_id,
+            limit=limit,
+        )
+        return [r.model_dump() for r in rows]
 
     @app.post("/api/cinema/edit")
     async def cinema_edit(
@@ -1479,6 +1615,7 @@ def create_app(config: HubConfig | None = None) -> FastAPI:
             cinema=cinema,
             scope=auth["scope"],
             owner_id=auth["owner_id"],
+            token_max_budget=auth.get("max_generation_budget", "economy"),
         )
         if changed:
             await broker.broadcast(

@@ -165,11 +165,14 @@
       toastPolicySet: "Routing policy updated", toastSwapped: "Roles updated",
       toastNoGoal: "Create an active Goal first",
       viewCinema: "Cinema Studio",
-      cinemaSubtitle: "Zero-VPS multi-engine video studio",
+      cinemaSubtitle: "Cinema v5 · Budget-controlled zero-VPS video studio",
       toastVideoQueued: "Cinema project created",
       toastVideoEditQueued: "Non-destructive edit queued",
       toastVideoImported: "Media uploaded to Cinema Media Store",
       toastVideoCancelled: "Cinema project cancelled",
+      toastAccountBudgetSaved: "Account rolling budget saved",
+      toastProjectPolicySaved: "Project budget policy updated",
+      toastAttemptReconciled: "Uncertain attempt reconciled",
     },
     fa: {
       authTitle: "اتصال به Cloud Swarm Hub",
@@ -287,11 +290,14 @@
       toastPolicySet: "سیاست توزیع تغییر کرد", toastSwapped: "نقش‌ها تغییر کرد",
       toastNoGoal: "ابتدا یک هدف فعال ثبت کنید",
       viewCinema: "استودیو سینما",
-      cinemaSubtitle: "استودیوی فیلم‌سازی چندموتوره بدون رندر روی سرور",
+      cinemaSubtitle: "سینما v5 · استودیوی فیلم‌سازی بودجه‌محور بدون رندر روی سرور",
       toastVideoQueued: "پروژه سینمایی ثبت شد",
       toastVideoEditQueued: "نسخه‌ی ویرایش غیرمخرب ثبت شد",
       toastVideoImported: "رسانه در مخزن Cinema آپلود شد",
       toastVideoCancelled: "پروژه سینمایی لغو شد",
+      toastAccountBudgetSaved: "سقف پنجره‌ای اکانت ذخیره شد",
+      toastProjectPolicySaved: "سیاست بودجه پروژه به‌روزرسانی شد",
+      toastAttemptReconciled: "تلاش نامشخص تسویه شد",
     },
   };
 
@@ -793,7 +799,7 @@
       });
     }
 
-    // Cinema Studio v3 host (uses the exact same unified CinemaService API as MCP)
+    // Cinema Studio v5 host (uses the exact same unified CinemaService API as MCP)
     const cinemaHost = $("cinema-studio-root");
     if (cinemaHost && CinemaStudio && typeof CinemaStudio.renderCinemaStudio === "function") {
       CinemaStudio.renderCinemaStudio(cinemaHost, state, {
@@ -833,6 +839,34 @@
               throw new Error(errTxt || `Upload HTTP ${putResp.status}`);
             }
             notify(t("toastVideoImported"), "ok");
+          } catch (err) {
+            notify(err.message, "error");
+          }
+        },
+        onSetAccountBudget: async (accountTag, payload) => {
+          try {
+            await api("PUT", `/api/cinema/accounts/${encodeURIComponent(accountTag)}/budget`, payload);
+            notify(t("toastAccountBudgetSaved"), "ok");
+          } catch (err) {
+            notify(err.message, "error");
+          }
+        },
+        onUpdateProjectPolicy: async (projectId, payload) => {
+          try {
+            await api("PATCH", `/api/cinema/projects/${encodeURIComponent(projectId)}/policy`, payload);
+            notify(t("toastProjectPolicySaved"), "ok");
+          } catch (err) {
+            notify(err.message, "error");
+          }
+        },
+        onReconcileAttempt: async (attemptId) => {
+          try {
+            await api("POST", `/api/cinema/attempts/${encodeURIComponent(attemptId)}/reconcile`, {
+              status: "failed_after_dispatch",
+              reconciled_by: "owner",
+              notes: "Reconciled from Dashboard UI",
+            });
+            notify(t("toastAttemptReconciled"), "ok");
           } catch (err) {
             notify(err.message, "error");
           }
@@ -1478,11 +1512,14 @@
       return;
     }
     if (parsed.kind === "video_generate") {
+      const q = parsed.quality_tier || "pro";
       await api("POST", "/api/cinema/generate", {
         prompt: parsed.prompt,
         duration_sec: parsed.duration_sec || 15,
         aspect_ratio: parsed.aspect_ratio || "16:9",
-        quality_tier: parsed.quality_tier || "pro",
+        quality: q,
+        quality_tier: q,
+        generation_budget: parsed.generation_budget || "economy",
       });
       setView("cinema");
       notify(t("toastVideoQueued"), "ok");
@@ -1494,6 +1531,7 @@
         start_sec: parsed.start_sec,
         end_sec: parsed.end_sec,
         instruction: parsed.instruction,
+        edit_layer: parsed.edit_layer || "auto",
       });
       setView("cinema");
       notify(t("toastVideoEditQueued"), "ok");

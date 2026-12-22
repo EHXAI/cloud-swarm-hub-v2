@@ -86,7 +86,7 @@
     { cmd: "/goal", usage: "/goal <title> | <desc>", descKey: "cmdGoal" },
     { cmd: "/task", usage: "/task <title> | <owned_paths_csv> | <desc>", descKey: "cmdTask" },
     { cmd: "/mode", usage: "/mode swarm|teamwork|high_precision", descKey: "cmdMode" },
-    { cmd: "/video", usage: "/video <prompt> | <dur_s> | <aspect> | <standard|pro|ultra>", descKey: "cmdVideo" },
+    { cmd: "/video", usage: "/video <prompt> | <dur_s> | <aspect> | <standard|pro|ultra> | [zero|economy|balanced|cinematic]", descKey: "cmdVideo" },
     { cmd: "/policy", usage: "/policy save_ag|balanced|all_hands", descKey: "cmdPolicy" },
     { cmd: "/swap", usage: "/swap <node_a> <node_b>", descKey: "cmdSwap" },
     { cmd: "/reconnect", usage: "/reconnect", descKey: "cmdReconnect" },
@@ -147,26 +147,38 @@
           var startSec = range ? Number(range[1]) : 0;
           var endSec = range ? Number(range[2]) : 4;
           if (!ep[0] || !ep[2] || endSec <= startSec) return { kind: "noop", reason: "invalid_video_edit" };
-          return {
+          var validLayers = ["auto", "subtitle", "price_text", "overlay", "color_mask", "generative"];
+          var lastToken = ep.length >= 4 ? String(ep[ep.length - 1] || "").toLowerCase() : "";
+          var hasLayer = lastToken && validLayers.indexOf(lastToken) !== -1;
+          var editRes = {
             kind: "video_edit",
             project_id: ep[0],
             start_sec: startSec,
             end_sec: endSec,
-            instruction: ep.slice(2).join(" | "),
+            instruction: hasLayer ? ep.slice(2, -1).join(" | ") : ep.slice(2).join(" | "),
           };
+          if (hasLayer) editRes.edit_layer = lastToken;
+          return editRes;
         }
         var vp = splitPiped(rest);
         var durVal = vp[1] ? Number(String(vp[1]).replace(/s$/i, "")) : 15;
         var aspectVal = ["16:9", "9:16", "1:1"].indexOf(vp[2]) !== -1 ? vp[2] : "16:9";
         var tierRaw = (vp[3] || "pro").toLowerCase();
         var tierVal = ["standard", "pro", "ultra"].indexOf(tierRaw) !== -1 ? tierRaw : "pro";
-        return {
+        var genRes = {
           kind: "video_generate",
           prompt: vp[0],
           duration_sec: Number.isFinite(durVal) && durVal >= 2 ? durVal : 15,
           aspect_ratio: aspectVal,
           quality_tier: tierVal,
         };
+        if (vp[4]) {
+          var budgetRaw = String(vp[4]).toLowerCase();
+          if (["zero", "economy", "balanced", "cinematic"].indexOf(budgetRaw) !== -1) {
+            genRes.generation_budget = budgetRaw;
+          }
+        }
+        return genRes;
       }
       case "mode": {
         var modeName = rest.split(/\s+/)[0];
